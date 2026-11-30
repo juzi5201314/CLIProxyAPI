@@ -1390,3 +1390,80 @@ codex:
 		t.Fatalf("expected one migration warning for round-tripped \"retired-option\", got %d: %v", len(warningsNullRT), warningsNullRT)
 	}
 }
+
+func TestConfigV8RequestsPayloadReplaceRoundTrip(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	initial := "config-version: 8\nserver:\n  port: 8317\nrequests:\n  payload:\n    default:\n      - models:\n          - name: \"gpt-*\"\n        params:\n          temperature: 0.2\n"
+	if errWrite := os.WriteFile(path, []byte(initial), 0o600); errWrite != nil {
+		t.Fatal(errWrite)
+	}
+	cfg, errLoad := config.LoadConfig(path)
+	if errLoad != nil {
+		t.Fatal(errLoad)
+	}
+	h := &Handler{cfg: cfg, configFilePath: path}
+	router := gin.New()
+	router.GET("/v8/management/config/*path", h.ConfigV8)
+	router.PATCH("/v8/management/config/*path", h.ConfigV8)
+	router.PUT("/v8/management/config/*path", h.ConfigV8)
+
+	doReq := func(method, url, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(method, url, strings.NewReader(body)))
+		return rec
+	}
+
+	// 1. PATCH requests adding payload.replace (role+positions and paths, literal deletion, numeric key, regex)
+	patchBody := `{"payload":{"default":[{"models":[{"name":"gpt-*"}],"params":{"temperature":0.2}}],"replace":[{"models":[{"name":"*","protocol":"claude","from-protocol":"openai","headers":{"X-Tier":"prod-*"},"match":[{"stage":"ready"}],"not-match":[{"blocked":true}],"exist":["messages"],"not-exist":["disabled"]}],"target":{"role":"user","positions":[1,2]},"replacements":[{"1":"false"},{" ":" "},{"remove":""},{"pattern":"schema"},{"pattern":"(?i)\\bhero\\b","replacement":"friend"},{"pattern":"(?s)<debug>.*?</debug>","replacement":""}]},{"models":[{"name":"gpt-*","protocol":"codex"}],"target":{"paths":["tools.#(type==\"function\")#.description","metadata.description"]},"replacements":[{"old":"new"}]}]}}`
+	rec := doReq(http.MethodPatch, "/v8/management/config/requests", patchBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH requests payload.replace failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	reloaded, errReload := config.LoadConfig(path)
+	if errReload != nil {
+		t.Fatalf("reload after PATCH failed: %v", errReload)
+	}
+	if len(reloaded.Payload.Default) != 1 {
+		t.Fatalf("expected payload.default preserved, got %#v", reloaded.Payload.Default)
+	}
+	if len(reloaded.Payload.Replace) != 2 {
+		t.Fatalf("expected 2 payload.replace rules, got %#v", reloaded.Payload.Replace)
+	}
+	if got := reloaded.Payload.Replace[0].Replacements; len(got) != 6 || got[0]["1"] != "false" || got[2]["remove"] != "" || got[3]["pattern"] != "schema" || got[5]["replacement"] != "" {
+		t.Fatalf("unexpected replacements round-trip: %#v", got)
+	}
+	if got := reloaded.Payload.Replace[1].Target.Paths; len(got) != 2 || got[0] != `tools.#(type=="function")#.description` {
+		t.Fatalf("unexpected paths target round-trip: %#v", got)
+	}
+
+	// 2. PATCH transitioning target from role+positions to role+all must not retain stale positions
+	transitionBody := `{"payload":{"default":[{"models":[{"name":"gpt-*"}],"params":{"temperature":0.2}}],"replace":[{"models":[{"name":"*"}],"target":{"role":"system","all":true},"replacements":[{"foo":"bar"}]}]}}`
+	rec = doReq(http.MethodPatch, "/v8/management/config/requests", transitionBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH transition failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	reloaded, errReload = config.LoadConfig(path)
+	if errReload != nil {
+		t.Fatalf("reload after transition failed: %v", errReload)
+	}
+	if len(reloaded.Payload.Replace) != 1 || reloaded.Payload.Replace[0].Target.Role != "system" || !reloaded.Payload.Replace[0].Target.All || len(reloaded.Payload.Replace[0].Target.Positions) != 0 {
+		t.Fatalf("unexpected transitioned rule: %#v", reloaded.Payload.Replace)
+	}
+
+	// 3. PUT removing payload.replace while preserving payload.default
+	deleteReplaceBody := `{"payload":{"default":[{"models":[{"name":"gpt-*"}],"params":{"temperature":0.2}}]}}`
+	rec = doReq(http.MethodPut, "/v8/management/config/requests", deleteReplaceBody)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT remove payload.replace failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	reloaded, errReload = config.LoadConfig(path)
+	if errReload != nil {
+		t.Fatalf("reload after PUT failed: %v", errReload)
+	}
+	if len(reloaded.Payload.Replace) != 0 || len(reloaded.Payload.Default) != 1 {
+		t.Fatalf("expected replace removed and default kept, got replace=%#v default=%#v", reloaded.Payload.Replace, reloaded.Payload.Default)
+	}
+}

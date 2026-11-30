@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -52,7 +52,13 @@ import {
   OAuthForm,
   StringListChipsInput,
   hasRemovedObjectKey,
+  patchNestedDoc,
 } from "@/components/config/config-section-forms";
+import {
+  PayloadReplaceEditor,
+  formatPayloadReplaceIssue,
+} from "@/components/config/payload-replace-editor";
+import { validatePayloadReplaceWire } from "@/components/config/payload-replace-model";
 import { config } from "@/api/management";
 import { putConfigPath } from "@/api/v8-config";
 import { errMessage } from "@/api/types";
@@ -114,6 +120,7 @@ const HANDLED_PATHS: Record<string, string[]> = {
     "streaming.keepalive-seconds",
     "streaming.bootstrap-retries",
     "streaming.send-keepalive-before-ft",
+    "payload.replace",
   ],
   upstream: [
     "codex.websocket-relay.idle-ttl",
@@ -457,7 +464,17 @@ export function ConfigPage() {
   const [tab, setTab] = useState(() => (searchParams.get("tab") === "yaml" ? "yaml" : "visual"));
   const [activeSection, setActiveSection] = useState("routing");
   const [drafts, setDrafts] = useState<Record<string, Doc>>({});
+  const [sectionErrors, setSectionErrors] = useState<Record<string, string | null>>({});
   const [yamlDraft, setYamlDraft] = useState<string | null>(null);
+
+  const setSectionError = useCallback((name: string, error: string | null) => {
+    setSectionErrors((prev) => (prev[name] === error ? prev : { ...prev, [name]: error }));
+  }, []);
+
+  const handleActiveSectionValidationChange = useCallback(
+    (error: string | null) => setSectionError(activeSection, error),
+    [activeSection, setSectionError],
+  );
 
   useEffect(() => {
     const paramTab = searchParams.get("tab");
@@ -498,6 +515,23 @@ export function ConfigPage() {
       const etag = doc.data?.etag ?? "";
       const originalSection = (doc.data?.config ?? {})[name] ?? {};
       const nextSection = drafts[name];
+      if (name === "requests" && isDoc(nextSection)) {
+        const origPayload = isDoc(originalSection) && isDoc(originalSection.payload) ? originalSection.payload : undefined;
+        const nextPayload = isDoc(nextSection.payload) ? nextSection.payload : undefined;
+        const payloadReplaceChanged =
+          JSON.stringify(origPayload?.replace ?? null) !== JSON.stringify(nextPayload?.replace ?? null);
+        if (payloadReplaceChanged) {
+          const wireIssues = validatePayloadReplaceWire(nextPayload?.replace);
+          if (wireIssues[0]) {
+            toast.error(formatPayloadReplaceIssue(t, wireIssues[0]));
+            return false;
+          }
+          if (sectionErrors.requests) {
+            toast.error(sectionErrors.requests);
+            return false;
+          }
+        }
+      }
       try {
         if (hasRemovedObjectKey(originalSection, nextSection)) {
           await putConfigPath(name, nextSection, etag);
@@ -690,6 +724,7 @@ export function ConfigPage() {
                     original={(doc.data.config[activeSection] ?? {}) as Doc}
                     draft={drafts[activeSection]}
                     onChange={(next) => setSectionDraft(activeSection, next)}
+                    onValidationChange={handleActiveSectionValidationChange}
                   />
                 ) : null}
               </div>
@@ -728,11 +763,13 @@ function ConfigSectionEditor({
   original,
   draft,
   onChange,
+  onValidationChange,
 }: {
   name: string;
   original: Doc;
   draft: Doc | undefined;
   onChange: (value: Doc) => void;
+  onValidationChange?: (error: string | null) => void;
 }) {
   const current = draft ?? original;
   const handled = HANDLED_PATHS[name];
@@ -797,7 +834,12 @@ function ConfigSectionEditor({
           {name === "routing" ? (
             <RoutingForm current={current} update={update} />
           ) : name === "requests" ? (
-            <RequestsForm current={current} update={update} />
+            <RequestsForm
+              current={current}
+              update={update}
+              onReplaceSection={onChange}
+              onValidationChange={onValidationChange}
+            />
           ) : name === "upstream" ? (
             <UpstreamForm current={current} update={update} />
           ) : name === "client" ? (
@@ -976,12 +1018,33 @@ function RoutingForm({ current, update }: { current: Doc; update: (changes: Part
   );
 }
 
-function RequestsForm({ current, update }: { current: Doc; update: (changes: Partial<Doc>) => void }) {
+function RequestsForm({
+  current,
+  update,
+  onReplaceSection,
+  onValidationChange,
+}: {
+  current: Doc;
+  update: (changes: Partial<Doc>) => void;
+  onReplaceSection: (next: Doc) => void;
+  onValidationChange?: (error: string | null) => void;
+}) {
   const proxyURL = String(current["proxy-url"] || "");
   const tlsHandshakeTimeout = Number(current["tls-handshake-timeout-seconds"] || 0);
   const passthroughHeaders = Boolean(current["passthrough-headers"]);
   const nonstreamKeepalive = Number(current["nonstream-keepalive-interval"] || 0);
   const streaming = (current.streaming as Doc | undefined) ?? {};
+  const payload = isDoc(current.payload) ? current.payload : {};
+
+  const handlePayloadReplaceChange = (nextReplace: Doc[] | undefined) => {
+    const nextPayload: Doc = { ...payload };
+    if (nextReplace === undefined) {
+      delete nextPayload.replace;
+    } else {
+      nextPayload.replace = nextReplace;
+    }
+    onReplaceSection(patchNestedDoc(current, "payload", nextPayload));
+  };
 
   return (
     <div className="space-y-5">
@@ -1089,6 +1152,13 @@ function RequestsForm({ current, update }: { current: Doc; update: (changes: Par
           </div>
         </div>
       </div>
+
+      {/* Payload Replace */}
+      <PayloadReplaceEditor
+        value={payload.replace}
+        onChange={handlePayloadReplaceChange}
+        onValidationChange={onValidationChange}
+      />
     </div>
   );
 }
