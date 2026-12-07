@@ -802,21 +802,27 @@ func TestExecuteModelPropagatesForcedProviderAndAuthID(t *testing.T) {
 		},
 	}
 	handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+	router := &handlerModelRouterTestHost{hasRouters: true}
+	handler.SetModelRouterHost(router)
 	authID := "model-execution-" + model
 
 	resp, errMsg := handler.ExecuteModel(context.Background(), ModelExecutionRequest{
-		EntryProtocol:  "openai",
-		ExitProtocol:   "openai",
-		Model:          model,
-		Body:           requestBody,
-		ForcedProvider: "custom-provider",
-		AuthID:         authID,
+		EntryProtocol:   "openai",
+		ExitProtocol:    "openai",
+		Model:           model,
+		Body:            requestBody,
+		ForcedProvider:  "custom-provider",
+		AuthID:          authID,
+		SkipModelRouter: true,
 	})
 	if errMsg != nil {
 		t.Fatalf("ExecuteModel() error = %+v", errMsg)
 	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if router.lastReq != nil {
+		t.Fatal("ExecuteModel invoked the skipped router")
 	}
 	_, gotOpts := executor.captured()
 	if gotOpts.Metadata[coreexecutor.PinnedAuthMetadataKey] != authID {
@@ -840,19 +846,25 @@ func TestExecuteModelStreamPropagatesForcedProviderAndAuthID(t *testing.T) {
 		},
 	}
 	handler := newModelExecutionHandler(t, model, executor, &sdkconfig.SDKConfig{})
+	router := &handlerModelRouterTestHost{hasRouters: true}
+	handler.SetModelRouterHost(router)
 	authID := "model-execution-" + model
 
 	stream, errMsg := handler.ExecuteModelStream(context.Background(), ModelExecutionRequest{
-		EntryProtocol:  "openai",
-		ExitProtocol:   "openai",
-		Model:          model,
-		Stream:         true,
-		Body:           requestBody,
-		ForcedProvider: "custom-provider",
-		AuthID:         authID,
+		EntryProtocol:   "openai",
+		ExitProtocol:    "openai",
+		Model:           model,
+		Stream:          true,
+		Body:            requestBody,
+		ForcedProvider:  "custom-provider",
+		AuthID:          authID,
+		SkipModelRouter: true,
 	})
 	if errMsg != nil {
 		t.Fatalf("ExecuteModelStream() error = %+v", errMsg)
+	}
+	if router.lastReq != nil {
+		t.Fatal("ExecuteModelStream invoked the skipped router")
 	}
 	_, gotOpts := executor.captured()
 	if gotOpts.Metadata[coreexecutor.PinnedAuthMetadataKey] != authID {

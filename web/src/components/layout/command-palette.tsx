@@ -84,6 +84,12 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             <Terminal className="mr-2 size-4 text-blue-500" />
             <span>{t("playground.title") || "接口调试"}</span>
           </CommandItem>
+        <CommandItem
+          keywords={["model detection", "detector", "检测", "模型检测", "/model-detection"]}
+          onSelect={() => runCommand(() => navigate("/model-detection"))}
+        >
+          <span>{t("modelDetection.title", "模型检测")}</span>
+        </CommandItem>
           <CommandItem
             keywords={["request-logs", "requests", "access", "请求日志", "调用记录", "/request-logs"]}
             onSelect={() => runCommand(() => navigate("/request-logs"))}

@@ -303,6 +303,102 @@ export interface ModelInfo {
   owned_by?: string;
 }
 
+export type ModelDetectionProtocol = "auto" | "responses" | "chat_completions" | "messages" | "gemini";
+
+export interface ModelDetectionTarget {
+  id: string;
+  auth_id: string;
+  provider: string;
+  name: string;
+  model: string;
+  protocol: Exclude<ModelDetectionProtocol, "auto">;
+  unpublished?: boolean;
+  disabled_provider?: boolean;
+  source?: "config" | "credential";
+  kind?: string;
+}
+
+export type ModelDetectionCredential = Pick<ModelDetectionTarget, "auth_id" | "name" | "protocol" | "source" | "kind" | "disabled_provider">;
+
+export interface ModelDetectionProgress {
+  phase: "queued" | "waiting" | "streaming" | "complete" | "failed" | "cancelled" | "analyzing";
+  index: number;
+  count: number;
+  expected_count: number;
+}
+
+export interface ModelDetectionOptions {
+  protocol: Exclude<ModelDetectionProtocol, "auto">;
+  count: number;
+  parallel: number;
+  stream: boolean;
+  effort: string;
+}
+
+export interface ModelDetectionChallenge {
+  id: string;
+  prompt: string;
+  expected_count: number;
+}
+
+export interface ModelDetectionSample {
+  state: "complete" | "truncated" | "failed" | "cancelled";
+  text: string;
+  raw_text: string;
+  count: number;
+  expected_count: number;
+  first_byte_ms?: number | null;
+  response_model?: string | null;
+  response_id?: string | null;
+  error?: string | null;
+}
+
+export interface ModelDetectionResult {
+  model: string;
+  display_name: string;
+  family: string;
+  family_name: string;
+  score: number;
+  probability: number | null;
+}
+
+export interface ModelDetectionAnalysis {
+  decision: string;
+  prediction: string;
+  prediction_name: string;
+  family_prediction: string;
+  family_prediction_name: string;
+  results: ModelDetectionResult[];
+  ranking_score?: number | null;
+  probability?: number | null;
+  used_outputs: number;
+  evidence?: { label?: string; reason?: string };
+}
+
+export interface ModelDetectionRecord {
+  id: string;
+  created_at: string;
+  target: ModelDetectionTarget;
+  options: ModelDetectionOptions;
+  challenges: ModelDetectionChallenge[];
+  samples: ModelDetectionSample[];
+  analysis: ModelDetectionAnalysis | null;
+  error?: string | null;
+}
+
+export interface ModelDetectionSummary {
+  id: string;
+  created_at: string;
+  provider: string;
+  name: string;
+  model: string;
+  protocol: string;
+  decision: string;
+  prediction: string;
+  prediction_name: string;
+  probability?: number | null;
+}
+
 export interface PluginMenu {
   path: string;
   menu: string;

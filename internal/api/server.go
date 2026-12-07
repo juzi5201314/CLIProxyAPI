@@ -26,6 +26,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/githubauth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/modeldetection"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pricing"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
@@ -92,6 +93,11 @@ type Server struct {
 
 	// management handler
 	mgmt *managementHandlers.Handler
+
+	modelDetectionMu      sync.Mutex
+	modelDetectionRunner  *modeldetection.Runner
+	modelDetectionStore   *modeldetection.Store
+	modelDetectionClosing bool
 
 	// pluginHost owns dynamic plugin Management API route dispatch.
 	pluginHost *pluginhost.Host
@@ -459,6 +465,9 @@ func (s *Server) Start() error {
 //   - error: An error if the server fails to stop
 func (s *Server) Stop(ctx context.Context) error {
 	log.Debug("Stopping API server...")
+	s.modelDetectionMu.Lock()
+	s.modelDetectionClosing = true
+	s.modelDetectionMu.Unlock()
 
 	if s.keepAliveEnabled {
 		select {
@@ -518,6 +527,13 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.tunnelHub != nil {
 		s.tunnelHub.Close()
 	}
+	s.modelDetectionMu.Lock()
+	if s.modelDetectionStore != nil {
+		if err := s.modelDetectionStore.Close(); err != nil && errCloseServer == nil {
+			errCloseServer = fmt.Errorf("failed to close model detection store: %w", err)
+		}
+	}
+	s.modelDetectionMu.Unlock()
 	if errCloseServer != nil {
 		return fmt.Errorf("failed to shutdown HTTP server: %v", errCloseServer)
 	}

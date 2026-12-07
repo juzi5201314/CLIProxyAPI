@@ -7,6 +7,7 @@ import {
   Blocks,
   Coins,
   Database,
+  Fingerprint,
   KeyRound,
   Layers,
   LayoutDashboard,
@@ -144,6 +145,7 @@ export function AppSidebar({ onOpenSearch, mobile, onNavigate }: AppSidebarProps
       items: [
         { to: "/", icon: LayoutDashboard, labelKey: "nav.dashboard", defaultLabel: "监控仪表盘" },
         { to: "/playground", icon: Terminal, labelKey: "playground.title", defaultLabel: "接口调试" },
+        { to: "/model-detection", icon: Fingerprint, labelKey: "nav.modelDetection", defaultLabel: "模型检测" },
         { to: "/request-logs", icon: Activity, labelKey: "nav.requestLogs", defaultLabel: "请求日志" },
         { to: "/request-db", icon: Database, labelKey: "nav.requestDb", defaultLabel: "日志存储管理" },
         { to: "/logs", icon: ScrollText, labelKey: "nav.logs", defaultLabel: "运行日志" },

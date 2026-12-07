@@ -511,6 +511,16 @@ func resolveAPIKeyModelAliasWithResult(cfg *internalconfig.Config, auth *Auth, r
 	return result
 }
 
+// ConfiguredUpstreamModels lists exact model names configured for this credential.
+func (m *Manager) ConfiguredUpstreamModels(auth *Auth) []string {
+	entries := configuredModelAliasEntries(m.loadAPIKeyModelRouting().config, auth)
+	models := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		models = append(models, entry.GetName())
+	}
+	return models
+}
+
 func configuredModelAliasEntries(cfg *internalconfig.Config, auth *Auth) []modelAliasEntry {
 	if cfg == nil || auth == nil {
 		return nil

@@ -35,6 +35,10 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/routing/model-definitions/:channel", s.mgmt.GetStaticModelDefinitions)
 	v8.POST("/routing/model-definitions/refresh", s.mgmt.RefreshModelDefinitions)
 	v8.POST("/models/refresh", s.mgmt.RefreshModelDefinitions)
+	v8.GET("/model-detection/targets", s.getModelDetectionTargets)
+	v8.POST("/model-detection/runs", s.createModelDetectionRun)
+	v8.GET("/model-detection/runs", s.listModelDetectionRuns)
+	v8.GET("/model-detection/runs/:id", s.getModelDetectionRun)
 
 	v8.GET("/observability/logs", s.mgmt.GetLogs)
 	v8.DELETE("/observability/logs", s.mgmt.DeleteLogs)

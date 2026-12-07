@@ -21,7 +21,6 @@ import {
   Terminal,
   Trash2,
   X,
-  type LucideIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -75,6 +74,7 @@ import {
   type Entry,
   type KindMeta,
 } from "@/components/providers/provider-tools";
+import { KindPill } from "@/components/providers/kind-pill";
 import { apiKeyProviders } from "@/api/management";
 import { errMessage } from "@/api/types";
 
@@ -714,38 +714,6 @@ export function ProvidersPage() {
 }
 
 // ------------------------------------------------------------------- Sub-components
-
-function KindPill({
-  active,
-  onClick,
-  icon: Icon,
-  label,
-  count,
-}: {
-  active: boolean;
-  onClick: () => void;
-  icon: LucideIcon;
-  label: string;
-  count: number;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs transition-colors duration-150 cursor-pointer ${
-        active
-          ? "border-foreground/15 bg-foreground text-background font-medium"
-          : "border-border bg-card text-muted-foreground hover:bg-secondary/70 hover:text-foreground"
-      }`}
-    >
-      <Icon className="size-3.5" />
-      <span>{label}</span>
-      <span className={`rounded px-1.5 text-[10px] tabular-nums font-mono font-medium ${active ? "bg-background/15 text-background" : "bg-muted text-muted-foreground"}`}>
-        {count}
-      </span>
-    </button>
-  );
-}
 
 function maskIdentity(entry: Entry, kind: KindMeta): string {
   const prefix = entry.prefix ? String(entry.prefix) : "";

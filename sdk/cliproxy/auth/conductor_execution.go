@@ -2330,6 +2330,11 @@ type RequestPreparer interface {
 	PrepareRequest(req *http.Request, auth *Auth) error
 }
 
+// RoutingProvider returns the provider key used to route inference for this credential.
+func (auth *Auth) RoutingProvider() string {
+	return executorKeyFromAuth(auth)
+}
+
 func executorKeyFromAuth(auth *Auth) string {
 	if auth == nil {
 		return ""

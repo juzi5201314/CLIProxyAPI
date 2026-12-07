@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
@@ -21,6 +22,34 @@ type ConfigSynthesizer struct{}
 // NewConfigSynthesizer creates a new ConfigSynthesizer instance.
 func NewConfigSynthesizer() *ConfigSynthesizer {
 	return &ConfigSynthesizer{}
+}
+
+// DisabledModelProbeCredentials builds detached snapshots for management probes.
+// The normal watcher never receives these credentials.
+func DisabledModelProbeCredentials(cfg *config.Config) ([]*coreauth.Auth, map[string][]string, error) {
+	models := make(map[string][]string)
+	auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{
+		Config: cfg, Now: time.Now(), IDGenerator: NewStableIDGenerator(), disabledProbeModels: models,
+	})
+	return auths, models, err
+}
+
+func keepConfigCredential(ctx *SynthesisContext, disabled bool) bool {
+	return disabled == (ctx.disabledProbeModels != nil)
+}
+
+func applyModelProbeSnapshot[T interface{ GetName() string }](ctx *SynthesisContext, auth *coreauth.Auth, entries []T) {
+	if ctx.disabledProbeModels == nil {
+		return
+	}
+	auth.Disabled = true
+	auth.Status = coreauth.StatusDisabled
+	auth.ID = "probe:" + auth.ID
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.GetName())
+	}
+	ctx.disabledProbeModels[auth.ID] = names
 }
 
 // authProxyConnectionPool converts a per-credential pool override from config into
@@ -169,7 +198,7 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 			idParts = append(idParts, poolID)
 		}
 		id, token := idGen.Next(idKind, idParts...)
-		if entry.Disabled || hasExcludedAllPattern(entry.ExcludedModels) {
+		if !keepConfigCredential(ctx, entry.Disabled || hasExcludedAllPattern(entry.ExcludedModels)) {
 			continue
 		}
 		attrs := map[string]string{
@@ -220,6 +249,7 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 			ProxyConnectionPool: authProxyConnectionPool(entry.ConnectionPool),
 		}
 		ApplyAuthExcludedModelsMeta(a, entry.ExcludedModels, "apikey")
+		applyModelProbeSnapshot(ctx, a, entry.Models)
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
@@ -249,7 +279,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 			idParts = append(idParts, poolID)
 		}
 		id, token := idGen.Next("claude:apikey", idParts...)
-		if ck.Disabled || hasExcludedAllPattern(ck.ExcludedModels) {
+		if !keepConfigCredential(ctx, ck.Disabled || hasExcludedAllPattern(ck.ExcludedModels)) {
 			continue
 		}
 		attrs := map[string]string{
@@ -309,6 +339,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 			ProxyConnectionPool: authProxyConnectionPool(ck.ConnectionPool),
 		}
 		ApplyAuthExcludedModelsMeta(a, ck.ExcludedModels, "apikey")
+		applyModelProbeSnapshot(ctx, a, ck.Models)
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
@@ -351,7 +382,7 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 			idParts = append(idParts, poolID)
 		}
 		id, token := idGen.Next(provider+":apikey", idParts...)
-		if entry.Disabled || hasExcludedAllPattern(entry.ExcludedModels) {
+		if !keepConfigCredential(ctx, entry.Disabled || hasExcludedAllPattern(entry.ExcludedModels)) {
 			continue
 		}
 		attrs := map[string]string{
@@ -413,6 +444,7 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 			ProxyConnectionPool: authProxyConnectionPool(entry.ConnectionPool),
 		}
 		ApplyAuthExcludedModelsMeta(a, entry.ExcludedModels, "apikey")
+		applyModelProbeSnapshot(ctx, a, entry.Models)
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
@@ -441,7 +473,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 		identitySig := providerName + "\x00" + base + "\x00" + prefix
 		occurrence := compatOccurrences[identitySig]
 		compatOccurrences[identitySig] = occurrence + 1
-		if compat.Disabled {
+		if !keepConfigCredential(ctx, compat.Disabled) {
 			continue
 		}
 		providerConcurrencyKey := openAICompatConcurrencyKey(providerName, base, prefix, occurrence)
@@ -502,6 +534,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 				UpdatedAt:           now,
 				ProxyConnectionPool: authProxyConnectionPool(openAICompatConnectionPool(compat, entry)),
 			}
+			applyModelProbeSnapshot(ctx, a, compat.Models)
 			if len(a.Metadata) == 0 {
 				a.Metadata = nil
 			}
@@ -553,6 +586,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 				UpdatedAt:           now,
 				ProxyConnectionPool: authProxyConnectionPool(openAICompatConnectionPool(compat, nil)),
 			}
+			applyModelProbeSnapshot(ctx, a, compat.Models)
 			if len(a.Metadata) == 0 {
 				a.Metadata = nil
 			}
@@ -583,7 +617,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 			idParts = append(idParts, poolID)
 		}
 		id, token := idGen.Next(idKind, idParts...)
-		if compat.Disabled || hasExcludedAllPattern(compat.ExcludedModels) {
+		if !keepConfigCredential(ctx, compat.Disabled || hasExcludedAllPattern(compat.ExcludedModels)) {
 			continue
 		}
 		attrs := map[string]string{
@@ -641,6 +675,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 			ProxyConnectionPool: authProxyConnectionPool(compat.ConnectionPool),
 		}
 		ApplyAuthExcludedModelsMeta(a, compat.ExcludedModels, "apikey")
+		applyModelProbeSnapshot(ctx, a, compat.Models)
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}

@@ -32,6 +32,7 @@ import { cn } from "@/lib/utils";
 const TITLES: Record<string, string> = {
   "/": "nav.dashboard",
   "/playground": "playground.title",
+  "/model-detection": "modelDetection.title",
   "/request-logs": "nav.requestLogs",
   "/request-db": "nav.requestDb",
   "/logs": "nav.logs",

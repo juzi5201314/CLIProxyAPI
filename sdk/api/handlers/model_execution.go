@@ -24,6 +24,7 @@ type modelExecutionOptions struct {
 	InternalSource          bool
 	SkipInterceptorPluginID string
 	SkipRouterPluginID      string
+	SkipModelRouter         bool
 	ForcedProvider          string
 	AuthSelectionModel      string
 	ProxyURL                string
@@ -59,6 +60,7 @@ type ModelExecutionRequest struct {
 	Alt                     string
 	SkipInterceptorPluginID string
 	SkipRouterPluginID      string
+	SkipModelRouter         bool // Bypass plugin model routing for an explicitly selected target.
 	ForcedProvider          string
 	AuthID                  string
 	ProxyURL                string
@@ -127,6 +129,7 @@ func (h *BaseAPIHandler) ExecuteModel(ctx context.Context, req ModelExecutionReq
 		InternalSource:          true,
 		SkipInterceptorPluginID: req.SkipInterceptorPluginID,
 		SkipRouterPluginID:      req.SkipRouterPluginID,
+		SkipModelRouter:         req.SkipModelRouter,
 		ForcedProvider:          req.ForcedProvider,
 		ProxyURL:                strings.TrimSpace(req.ProxyURL),
 		Path:                    strings.TrimSpace(req.Path),
@@ -165,6 +168,7 @@ func (h *BaseAPIHandler) ExecuteModelStream(ctx context.Context, req ModelExecut
 		InternalSource:          true,
 		SkipInterceptorPluginID: req.SkipInterceptorPluginID,
 		SkipRouterPluginID:      req.SkipRouterPluginID,
+		SkipModelRouter:         req.SkipModelRouter,
 		ForcedProvider:          req.ForcedProvider,
 		ProxyURL:                strings.TrimSpace(req.ProxyURL),
 		Path:                    strings.TrimSpace(req.Path),

@@ -20,7 +20,6 @@ interface SSEFrame {
  * header (EventSource cannot send headers). Resolves when the stream ends.
  */
 export async function consumeSSE(path: string, handlers: SSEHandlers, signal: AbortSignal): Promise<void> {
-  let buffer = "";
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal.addEventListener("abort", onAbort, { once: true });
@@ -36,8 +35,21 @@ export async function consumeSSE(path: string, handlers: SSEHandlers, signal: Ab
     }
     handlers.onOpen?.();
 
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
+    await readSSEFrames(response.body, (frame) => dispatchFrame(frame, handlers));
+    handlers.onEnd?.();
+  } catch (error) {
+    if (signal.aborted || controller.signal.aborted) return;
+    handlers.onEnd?.(error);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+export async function readSSEFrames(body: ReadableStream<Uint8Array>, onFrame: (frame: SSEFrame) => void): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -46,16 +58,12 @@ export async function consumeSSE(path: string, handlers: SSEHandlers, signal: Ab
       while (boundary >= 0) {
         const frame = parseFrame(buffer.slice(0, boundary));
         buffer = buffer.slice(boundary + 2);
-        if (frame) dispatchFrame(frame, handlers);
+        if (frame) onFrame(frame);
         boundary = buffer.indexOf("\n\n");
       }
     }
-    handlers.onEnd?.();
-  } catch (error) {
-    if (signal.aborted || controller.signal.aborted) return;
-    handlers.onEnd?.(error);
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
   }
 }
 

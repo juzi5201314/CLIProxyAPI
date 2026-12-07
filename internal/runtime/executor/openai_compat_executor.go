@@ -51,11 +51,17 @@ func ensureOpenAICompatUserAgent(r *http.Request, clientHeaders ...http.Header) 
 type OpenAICompatExecutor struct {
 	provider string
 	cfg      *config.Config
+	entry    *config.OpenAICompatibility
 }
 
 // NewOpenAICompatExecutor creates an executor bound to a provider key (e.g., "openrouter").
 func NewOpenAICompatExecutor(provider string, cfg *config.Config) *OpenAICompatExecutor {
 	return &OpenAICompatExecutor{provider: provider, cfg: cfg}
+}
+
+// NewOpenAICompatProbeExecutor binds a standalone probe to the selected config entry.
+func NewOpenAICompatProbeExecutor(provider string, cfg *config.Config, entry *config.OpenAICompatibility) *OpenAICompatExecutor {
+	return &OpenAICompatExecutor{provider: provider, cfg: cfg, entry: entry}
 }
 
 // Identifier implements cliproxyauth.ProviderExecutor.
@@ -1152,6 +1158,9 @@ func (e *OpenAICompatExecutor) resolveCredentials(auth *cliproxyauth.Auth) (base
 }
 
 func (e *OpenAICompatExecutor) resolveCompatConfig(auth *cliproxyauth.Auth, req cliproxyexecutor.Request) *config.OpenAICompatibility {
+	if e.entry != nil {
+		return e.entry
+	}
 	if auth == nil || e.cfg == nil {
 		return nil
 	}

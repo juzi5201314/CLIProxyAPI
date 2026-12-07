@@ -1,4 +1,6 @@
-import { client, v0 } from "./client";
+import { client, managementURL, v0 } from "./client";
+import { readSSEFrames } from "./sse";
+import { currentKey, useAuthStore } from "@/stores/auth";
 import { ApiError } from "./types";
 import type {
   AuthFileListResponse,
@@ -7,6 +9,12 @@ import type {
   ErrorLogFile,
   LogLinesResponse,
   ModelInfo,
+  ModelDetectionCredential,
+  ModelDetectionProgress,
+  ModelDetectionProtocol,
+  ModelDetectionRecord,
+  ModelDetectionSummary,
+  ModelDetectionTarget,
   ModelPrice,
   ModelPricesResponse,
   OAuthPollStatus,
@@ -137,6 +145,59 @@ export const requestDB = {
 };
 
 // --------------------------------------------------------------- server info
+
+// -------------------------------------------------------- model detection
+
+export const modelDetection = {
+  async targets(): Promise<{ targets: ModelDetectionTarget[]; credentials: ModelDetectionCredential[] }> {
+    const { data } = await client.get("/model-detection/targets");
+    return data;
+  },
+  async run(payload: {
+    target_id?: string;
+    auth_id?: string;
+    model?: string;
+    protocol: ModelDetectionProtocol;
+    count: number;
+    parallel: number;
+    stream: boolean;
+    effort: string;
+  }, onProgress: (event: ModelDetectionProgress) => void): Promise<ModelDetectionRecord> {
+    const response = await fetch(managementURL("/model-detection/runs"), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${currentKey()}`,
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null) as { error?: string } | null;
+      if (response.status === 401 || (response.status === 403 && /management key/i.test(body?.error ?? ""))) {
+        useAuthStore.getState().clear();
+      }
+      throw new ApiError(body?.error ?? response.statusText, response.status);
+    }
+    if (!response.body) throw new Error("Model detection response is empty");
+    let record: ModelDetectionRecord | undefined;
+    await readSSEFrames(response.body, ({ event, data }) => {
+      if (event === "progress") onProgress(JSON.parse(data) as ModelDetectionProgress);
+      if (event === "result") record = JSON.parse(data) as ModelDetectionRecord;
+      if (event === "error") throw new Error((JSON.parse(data) as { error: string }).error);
+    });
+    if (!record) throw new Error("Model detection stream closed before returning a result");
+    return record;
+  },
+  async runs(limit = 30, offset = 0): Promise<{ runs: ModelDetectionSummary[]; has_more: boolean }> {
+    const { data } = await client.get("/model-detection/runs", { params: { limit, offset } });
+    return data as { runs: ModelDetectionSummary[]; has_more: boolean };
+  },
+  async runDetail(id: string): Promise<ModelDetectionRecord> {
+    const { data } = await client.get(`/model-detection/runs/${encodeURIComponent(id)}`);
+    return data as ModelDetectionRecord;
+  },
+};
 
 export const server = {
   async info(): Promise<ServerInfo> {

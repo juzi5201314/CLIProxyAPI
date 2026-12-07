@@ -37,7 +37,8 @@ type SynthesisContext struct {
 	// IncompleteFiles records existing auth JSON file paths whose contents were
 	// empty or not valid JSON during a non-strict directory scan, or file/directory
 	// paths whose os.ReadFile or os.ReadDir failed with an error other than fs.ErrNotExist.
-	IncompleteFiles map[string]struct{}
+	IncompleteFiles     map[string]struct{}
+	disabledProbeModels map[string][]string
 }
 
 // RecordIncompleteFile records an existing auth JSON file whose content is not yet complete JSON

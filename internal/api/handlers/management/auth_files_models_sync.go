@@ -225,6 +225,14 @@ func (h *Handler) getCachedModels(idOrName string) []*registry.ModelInfo {
 	return nil
 }
 
+// CachedCredentialModels returns previously discovered models for management tools.
+func (h *Handler) CachedCredentialModels(auth *coreauth.Auth) []*registry.ModelInfo {
+	if models := h.getCachedModels(auth.ID); len(models) > 0 {
+		return models
+	}
+	return parseCachedModelsMetadata(auth.Metadata["cached_models"])
+}
+
 func parseCachedModelsMetadata(raw any) []*registry.ModelInfo {
 	switch items := raw.(type) {
 	case []any:

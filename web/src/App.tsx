@@ -20,6 +20,7 @@ import { PluginsPage } from "@/pages/plugins";
 import { PluginPages } from "@/pages/plugin-pages";
 import { SystemPage } from "@/pages/system";
 import { PlaygroundPage } from "@/pages/playground";
+import { ModelDetectionPage } from "@/pages/model-detection";
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const key = useAuthStore((state) => state.key);
@@ -55,6 +56,7 @@ export default function App() {
             >
               <Route path="/" element={<DashboardPage />} />
               <Route path="/playground" element={<PlaygroundPage />} />
+              <Route path="/model-detection" element={<ModelDetectionPage />} />
               <Route path="/request-logs" element={<RequestLogsPage />} />
               <Route path="/request-db" element={<RequestDBPage />} />
               <Route path="/logs" element={<FileLogsPage />} />
