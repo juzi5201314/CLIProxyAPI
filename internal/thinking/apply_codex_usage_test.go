@@ -210,11 +210,12 @@ func TestApplyConfigurationUpdateRouting(t *testing.T) {
 			wantSame:   true,
 		},
 		{
-			name:       "supported native suffix still strips effort without thinking metadata",
+			name:       "没有等级元数据时仍应用显式后缀",
 			body:       `{"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"ok"}]}`,
 			supported:  true,
 			noThinking: true,
 			suffix:     "high",
+			wantEffort: "high",
 			wantInput:  `[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"ok"}]`,
 		},
 		{
@@ -263,8 +264,9 @@ func TestApplyConfigurationUpdateRouting(t *testing.T) {
 			noThinking: true, wantInput: `[{"role":"user","content":"ok"}]`,
 		},
 		{
-			name:       "unsupported without thinking support strips effort but keeps summary",
+			name:       "不支持更新时仍保留最终等级和摘要",
 			body:       `{"reasoning":{"effort":"xhigh","summary":"auto","other":7},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"ok"}]}`,
+			wantEffort: "low",
 			noThinking: true, wantInput: `[{"role":"user","content":"ok"}]`,
 		},
 		{
@@ -380,10 +382,10 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 			wantEffort: "xhigh", wantLevel: thinking.LevelXHigh, wantMode: thinking.ModeLevel,
 		},
 		{
-			name:       "unsupported none uses minimum effort",
+			name:       "保留 none 并记录真实等级",
 			body:       `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
-			wantBody:   `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
-			wantEffort: "low", wantLevel: thinking.LevelLow, wantMode: thinking.ModeLevel, wantBaseline: thinking.LevelHigh,
+			wantBody:   `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
+			wantEffort: "none", wantMode: thinking.ModeNone, wantBaseline: thinking.LevelHigh,
 		},
 	}
 	for _, tc := range tests {

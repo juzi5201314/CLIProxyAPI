@@ -40,7 +40,7 @@ func (a *Applier) Apply(body []byte, config thinking.ThinkingConfig, modelInfo *
 }
 
 // ApplyDoc writes thinking configuration onto doc in place.
-func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo) error {
+func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, _ *registry.ModelInfo) error {
 	if doc == nil {
 		return nil
 	}
@@ -54,18 +54,18 @@ func (a *Applier) ApplyDoc(doc *ojson.Doc, config thinking.ThinkingConfig, model
 
 	switch config.Mode {
 	case thinking.ModeLevel:
-		applyInteractionsLevelDoc(doc, string(config.Level), modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
+		applyInteractionsLevelDoc(doc, string(config.Level), summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 	case thinking.ModeBudget:
-		applyInteractionsBudgetDoc(doc, config.Budget, modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
+		applyInteractionsBudgetDoc(doc, config.Budget, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 	case thinking.ModeAuto:
 		restoreInteractionsThinkingSummariesDoc(doc, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 	case thinking.ModeNone:
-		applyInteractionsNoneDoc(doc, config, modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
+		applyInteractionsNoneDoc(doc, config, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 	}
 	return nil
 }
 
-func applyInteractionsBudgetDoc(doc *ojson.Doc, budget int, modelInfo *registry.ModelInfo, summaries string, hasSummaries bool, includeThoughts, hasIncludeThoughts bool) {
+func applyInteractionsBudgetDoc(doc *ojson.Doc, budget int, summaries string, hasSummaries bool, includeThoughts, hasIncludeThoughts bool) {
 	level, ok := thinking.ConvertBudgetToLevel(budget)
 	if !ok {
 		restoreInteractionsThinkingSummariesDoc(doc, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
@@ -75,25 +75,24 @@ func applyInteractionsBudgetDoc(doc *ojson.Doc, budget int, modelInfo *registry.
 	case string(thinking.LevelNone), string(thinking.LevelAuto):
 		restoreInteractionsThinkingSummariesDoc(doc, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 	default:
-		applyInteractionsLevelDoc(doc, level, modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
+		applyInteractionsLevelDoc(doc, level, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 	}
 }
 
-func applyInteractionsLevelDoc(doc *ojson.Doc, level string, modelInfo *registry.ModelInfo, summaries string, hasSummaries bool, includeThoughts, hasIncludeThoughts bool) {
-	level = normalizeInteractionsLevel(level, modelInfo)
+func applyInteractionsLevelDoc(doc *ojson.Doc, level string, summaries string, hasSummaries bool, includeThoughts, hasIncludeThoughts bool) {
 	if level != "" {
 		_ = doc.Set("generation_config.thinking_level", level)
 	}
 	restoreInteractionsThinkingSummariesDoc(doc, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 }
 
-func applyInteractionsNoneDoc(doc *ojson.Doc, config thinking.ThinkingConfig, modelInfo *registry.ModelInfo, summaries string, hasSummaries bool, includeThoughts, hasIncludeThoughts bool) {
+func applyInteractionsNoneDoc(doc *ojson.Doc, config thinking.ThinkingConfig, summaries string, hasSummaries bool, includeThoughts, hasIncludeThoughts bool) {
 	if config.Level != "" {
-		applyInteractionsLevelDoc(doc, string(config.Level), modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
+		applyInteractionsLevelDoc(doc, string(config.Level), summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 		return
 	}
 	if config.Budget > 0 {
-		applyInteractionsBudgetDoc(doc, config.Budget, modelInfo, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
+		applyInteractionsBudgetDoc(doc, config.Budget, summaries, hasSummaries, includeThoughts, hasIncludeThoughts)
 		return
 	}
 }
@@ -166,25 +165,4 @@ func originalInteractionsIncludeThoughtsDoc(doc *ojson.Doc) (bool, bool) {
 		}
 	}
 	return false, false
-}
-
-func normalizeInteractionsLevel(level string, modelInfo *registry.ModelInfo) string {
-	level = strings.ToLower(strings.TrimSpace(level))
-	if level == "" || level == string(thinking.LevelNone) || level == string(thinking.LevelAuto) {
-		return ""
-	}
-	if modelInfo != nil && modelInfo.Thinking != nil && len(modelInfo.Thinking.Levels) > 0 {
-		for _, candidate := range modelInfo.Thinking.Levels {
-			if strings.EqualFold(candidate, level) {
-				return strings.ToLower(candidate)
-			}
-		}
-		return strings.ToLower(modelInfo.Thinking.Levels[len(modelInfo.Thinking.Levels)-1])
-	}
-	switch level {
-	case string(thinking.LevelMax), string(thinking.LevelXHigh):
-		return string(thinking.LevelHigh)
-	default:
-		return level
-	}
 }

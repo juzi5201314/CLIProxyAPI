@@ -9,7 +9,7 @@ import (
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/codex"
 )
 
-func TestApplyThinkingNativeResponsesValidatesEffort(t *testing.T) {
+func TestApplyThinkingNativeResponsesPassesThroughEffort(t *testing.T) {
 	for _, model := range []string{"gpt-6-sol", "gpt-6.1-sol"} {
 		for _, format := range []string{"openai-response", "codex"} {
 			for _, tc := range []struct {
@@ -19,36 +19,40 @@ func TestApplyThinkingNativeResponsesValidatesEffort(t *testing.T) {
 				want   string
 			}{
 				{
-					name: "unsupported baseline uses minimum effort",
+					name: "基线 none 不被替换",
 					body: `{"reasoning":{"effort":"none","summary":"auto","other":7},"input":[{"role":"user","content":"hi"}]}`,
-					want: `{"reasoning":{"effort":"low","summary":"auto","other":7},"input":[{"role":"user","content":"hi"}]}`,
+					want: `{"reasoning":{"effort":"none","summary":"auto","other":7},"input":[{"role":"user","content":"hi"}]}`,
 				},
 				{
-					name: "every update is validated without flattening the baseline",
+					name: "保留每次更新和基线",
 					body: `{"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"none","other":7}},{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"assistant","content":"reply"},{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
-					want: `{"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low","other":7}},{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"assistant","content":"reply"},{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
+					want: `{"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"none","other":7}},{"role":"user","content":"first"},{"type":"configuration_update","reasoning":{"effort":"high"}},{"role":"assistant","content":"reply"},{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
 				},
 				{
 					name: "update does not invent a baseline",
 					body: `{"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"role":"user","content":"hi"}]}`,
-					want: `{"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"hi"}]}`,
+					want: `{"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"role":"user","content":"hi"}]}`,
 				},
 				{
-					name:   "suffix overrides baseline but updates are still validated",
+					name:   "后缀只覆盖基线",
 					suffix: "(high)",
 					body:   `{"reasoning":{"effort":"invalid","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
-					want:   `{"reasoning":{"effort":"high","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
+					want:   `{"reasoning":{"effort":"high","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
 				},
 				{
-					name:   "invalid suffix does not bypass effort validation",
+					name:   "未识别的后缀不改变请求等级",
 					suffix: "(invalid)",
 					body:   `{"reasoning":{"effort":"none"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
-					want:   `{"reasoning":{"effort":"low"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
+					want:   `{"reasoning":{"effort":"none"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
 				},
 				{
-					name: "auto uses the existing model fallback",
+					name: "保留 auto",
 					body: `{"reasoning":{"effort":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"auto"}}]}`,
-					want: `{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"medium"}}]}`,
+					want: `{"reasoning":{"effort":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"auto"}}]}`,
+				},
+				{
+					name: "透传未登记等级",
+					body: `{"reasoning":{"effort":"disabled"},"input":[{"type":"configuration_update","reasoning":{"effort":"Future-Level"}}]}`,
 				},
 				{
 					name: "supported efforts remain byte identical",
@@ -121,9 +125,9 @@ func TestApplyThinkingNativeResponsesRespectsModelCapabilities(t *testing.T) {
 			want:        body,
 		},
 		{
-			name:     "configured model uses its lowest level rather than a hardcoded low",
+			name:     "模型等级列表不覆盖请求",
 			thinking: &registry.ThinkingSupport{Levels: []string{"high", "medium"}},
-			want:     `{"reasoning":{"effort":"medium","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"medium"}}]}`,
+			want:     body,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -136,5 +140,15 @@ func TestApplyThinkingNativeResponsesRespectsModelCapabilities(t *testing.T) {
 				t.Fatalf("body = %s, want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestNativeResponsesMapsOnlyExplicitLevels(t *testing.T) {
+	info := &registry.ModelInfo{ID: "route", SupportConfigurationUpdate: true, ThinkingLevelMapping: map[string]string{"high": "ultra", "disabled": "none"}}
+	const body = `{"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}},{"type":"configuration_update","reasoning":{"effort":"Future-Level"}}]}`
+	const want = `{"reasoning":{"effort":"ultra"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"type":"configuration_update","reasoning":{"effort":"Future-Level"}}]}`
+	got, err := thinking.ApplyThinkingWithModelInfo([]byte(body), nil, info.ID, "openai-response", "codex", "codex", info)
+	if err != nil || string(got) != want {
+		t.Fatalf("映射未按预期生效：body=%s err=%v", got, err)
 	}
 }

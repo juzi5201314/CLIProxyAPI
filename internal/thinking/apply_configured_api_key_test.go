@@ -79,7 +79,7 @@ func TestApplyThinkingWithModelInfoMapsResponsesToCodexHighIntent(t *testing.T) 
 	}
 }
 
-func TestApplyThinkingWithModelInfoKeepsSameFamilyValidationStrict(t *testing.T) {
+func TestApplyThinkingWithModelInfoPassesThroughUnlistedLevels(t *testing.T) {
 	modelInfo := &registry.ModelInfo{
 		ID:       "openai-upstream",
 		Type:     "openai",
@@ -96,8 +96,8 @@ func TestApplyThinkingWithModelInfoKeepsSameFamilyValidationStrict(t *testing.T)
 
 	bogusBody := []byte(`{"reasoning_effort":"bogus"}`)
 	out, err = thinking.ApplyThinkingWithModelInfo(bogusBody, bogusBody, "openai-upstream", "openai", "openai", "openai", modelInfo)
-	if err == nil {
-		t.Fatalf("ApplyThinkingWithModelInfo() error = nil, want unsupported bogus error; body=%s", out)
+	if err != nil || string(out) != string(bogusBody) {
+		t.Fatalf("未列出的等级必须透传: body=%s err=%v", out, err)
 	}
 }
 

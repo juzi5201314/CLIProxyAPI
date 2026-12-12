@@ -14,7 +14,7 @@ import (
 // This function performs comprehensive validation:
 //   - Checks if the model supports thinking
 //   - Auto-converts between Budget and Level formats based on model capability
-//   - Validates that requested level is in the model's supported levels list
+//   - 显式等级由上游校验，目录中的等级只用于数字预算转换。
 //   - Clamps budget values to model's allowed range
 //   - When converting Budget -> Level for level-only models, clamps the derived standard level to the nearest supported level
 //     (special values none/auto are preserved)
@@ -29,7 +29,7 @@ import (
 //
 // Returns:
 //   - Normalized ThinkingConfig with clamped values
-//   - ThinkingError if validation fails (ErrThinkingNotSupported, ErrLevelNotSupported, etc.)
+//   - 数字预算不合法时返回 ThinkingError。
 //
 // Auto-conversion behavior:
 //   - Budget-only model + Level config → Level converted to Budget
@@ -46,6 +46,9 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 		support = modelInfo.Thinking
 	}
 
+	if config.Mode == ModeLevel && (support == nil || toFormat == "openai" || toFormat == "codex" || toFormat == "xai") {
+		return &config, nil
+	}
 	if support == nil {
 		if config.Mode != ModeNone {
 			return nil, NewThinkingErrorWithModel(ErrThinkingNotSupported, "thinking not supported for this model", model)
@@ -82,7 +85,7 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 			}
 			budget, ok := ConvertLevelToBudget(string(config.Level))
 			if !ok {
-				return nil, NewThinkingError(ErrUnknownLevel, fmt.Sprintf("unknown level: %s", config.Level))
+				return &config, nil
 			}
 			config.Mode = ModeBudget
 			config.Budget = budget
@@ -117,17 +120,6 @@ func ValidateConfig(config ThinkingConfig, modelInfo *registry.ModelInfo, fromFo
 	if config.Mode == ModeBudget && config.Budget == 0 {
 		config.Mode = ModeNone
 		config.Level = ""
-	}
-
-	// Unknown/bogus level strings (neither in support.Levels nor a canonical level)
-	// still fail validation; canonical levels pass through verbatim without clamping
-	// or rejection against support.Levels.
-	if len(support.Levels) > 0 && config.Mode == ModeLevel {
-		if !isLevelSupported(string(config.Level), support.Levels) && levelIndex(string(config.Level)) == -1 {
-			validLevels := normalizeLevels(support.Levels)
-			message := fmt.Sprintf("level %q not supported, valid levels: %s", strings.ToLower(string(config.Level)), strings.Join(validLevels, ", "))
-			return nil, NewThinkingError(ErrLevelNotSupported, message)
-		}
 	}
 
 	if strictBudget && config.Mode == ModeBudget && !budgetDerivedFromLevel {
@@ -370,14 +362,6 @@ func levelIndex(level string) int {
 		}
 	}
 	return -1
-}
-
-func normalizeLevels(levels []string) []string {
-	out := make([]string, len(levels))
-	for i, l := range levels {
-		out[i] = strings.ToLower(strings.TrimSpace(l))
-	}
-	return out
 }
 
 // isBudgetCapableProvider returns true if the provider supports budget-based thinking.

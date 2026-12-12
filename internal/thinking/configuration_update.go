@@ -56,10 +56,9 @@ func extractConfigurationUpdateConfigFromInput(input ojson.Result) ThinkingConfi
 	}
 }
 
-// normalizeNativeResponsesEffortDoc validates each effort without collapsing the
-// baseline or update timeline. A valid model suffix replaces the baseline later.
-func normalizeNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo *registry.ModelInfo, applier ProviderApplier, fromFormat, toFormat string, skipBaseline bool) (bool, error) {
-	if doc == nil || !docValid || IsUserDefinedModel(modelInfo) || modelInfo.Thinking == nil || len(modelInfo.Thinking.Levels) == 0 {
+// 只应用显式映射，不按模型目录改写基线或各次更新。后缀优先于基线。
+func mapNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo *registry.ModelInfo, skipBaseline bool) (bool, error) {
+	if doc == nil || !docValid || len(modelInfo.ThinkingLevelMapping) == 0 {
 		return false, nil
 	}
 
@@ -79,24 +78,14 @@ func normalizeNativeResponsesEffortDoc(doc *ojson.Doc, docValid bool, modelInfo 
 	modified := false
 	for _, path := range paths {
 		effort := doc.Get(path)
-		if effort.Type != ojson.String || strings.TrimSpace(effort.String()) == "" || HasLevel(modelInfo.Thinking.Levels, effort.String()) {
+		if effort.Type != ojson.String {
 			continue
 		}
-		config := ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(strings.ToLower(strings.TrimSpace(effort.String())))}
-		validated, errValidate := ValidateConfig(config, modelInfo, fromFormat, toFormat, false)
-		if errValidate != nil {
-			return modified, errValidate
-		}
-
-		// Use the provider's output rules, including ModeNone with a minimum Level.
-		normalized := ojson.NewDocString("{}")
-		normalizedValid := true
-		if _, errApply := invokeProviderApplierOnDoc(applier, normalized, &normalizedValid, *validated, modelInfo); errApply != nil {
-			return modified, errApply
-		}
-		value := normalized.Get("reasoning.effort")
-		if value.Type == ojson.String && value.String() != effort.String() {
-			if errSet := doc.Set(path, value.String()); errSet != nil {
+		config := ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(effort.String())}
+		mapped := applyThinkingLevelMapping(config, modelInfo)
+		if mapped != config {
+			value := reasoningEffortFromConfig(mapped)
+			if errSet := doc.Set(path, value); errSet != nil {
 				return modified, errSet
 			}
 			modified = true
@@ -195,29 +184,4 @@ func stripConfigurationUpdatesDoc(doc *ojson.Doc, docValid bool) bool {
 		return false
 	}
 	return doc.SetRaw("input", "["+strings.Join(kept, ",")+"]") == nil
-}
-
-// stripResponsesEffort leaves summary and unrelated reasoning fields intact.
-func stripResponsesEffort(body []byte) []byte {
-	if len(body) == 0 || !ojson.ValidBytes(body) {
-		return body
-	}
-	doc := ojson.NewDoc(body)
-	if !stripResponsesEffortDoc(doc, true) {
-		return body
-	}
-	return doc.Bytes()
-}
-
-func stripResponsesEffortDoc(doc *ojson.Doc, docValid bool) bool {
-	if doc == nil || !docValid || !doc.Get("reasoning.effort").Exists() {
-		return false
-	}
-	if errDelete := doc.Delete("reasoning.effort"); errDelete != nil {
-		return false
-	}
-	if reasoning := doc.Get("reasoning"); reasoning.IsObject() && len(reasoning.Map()) == 0 {
-		_ = doc.Delete("reasoning")
-	}
-	return true
 }

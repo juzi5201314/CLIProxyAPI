@@ -317,10 +317,10 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 
 	// 3. Model capability check
 	if nativeResponses {
-		normalized, errNormalize := normalizeNativeResponsesEffortDoc(doc, docValid, modelInfo, applier, fromFormat, providerFormat, HasThinkingSuffix(model))
-		modified = modified || normalized
-		if errNormalize != nil {
-			return modified, errNormalize
+		mapped, err := mapNativeResponsesEffortDoc(doc, docValid, modelInfo, HasThinkingSuffix(model))
+		modified = modified || mapped
+		if err != nil {
+			return modified, err
 		}
 	}
 	if !suffixResult.HasSuffix && len(sourceBody) > 0 && isResponsesFormat(fromFormat) && !docValid && hasThinkingConfig(extractConfigurationUpdateConfig(sourceBody)) {
@@ -328,7 +328,7 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		return modified, nil
 	}
 	if nativeResponses && !suffixResult.HasSuffix {
-		// Native Responses preserves the baseline and update timeline after validation.
+		// 保留原生请求中的基线和完整更新序列。
 		if log.IsLevelEnabled(log.DebugLevel) && (modelInfo.Thinking != nil || modelInfo.UserDefined) {
 			if config := extractCodexUsageConfigDoc(doc, docValid); hasThinkingConfig(config) {
 				fields := log.Fields{
@@ -355,6 +355,14 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 		}
 		return modified, nil
 	}
+	// 上游模型目录缺少能力描述时仍需应用显式后缀和映射，不修改共享目录。
+	if modelInfo != nil && modelInfo.Thinking == nil && !isPluginApplier && !modelInfo.UserDefined {
+		if responseTarget || providerFormat == "openai" || suffixResult.HasSuffix || sourceConfig.Mode == ModeLevel || extractThinkingConfigDoc(doc, docValid, providerFormat).Mode == ModeLevel {
+			custom := *modelInfo
+			custom.UserDefined = true
+			modelInfo = &custom
+		}
+	}
 	if IsUserDefinedModel(modelInfo) || (isPluginApplier && modelInfo.Thinking == nil) {
 		userMod, errUser := applyUserDefinedModelDoc(doc, docValid, modelInfo, fromFormat, providerFormat, providerKey, suffixResult, sourceConfig, nativeResponses, summaryConfig)
 		return modified || userMod, errUser
@@ -366,12 +374,6 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 				"model":    baseModel,
 				"provider": providerFormat,
 			}).Debug("thinking: model does not support thinking, stripping config |")
-			if responseTarget {
-				if stripResponsesEffortDoc(doc, docValid) {
-					modified = true
-				}
-				return modified, nil
-			}
 			if docValid && stripThinkingFieldsDoc(doc, providerFormat) {
 				modified = true
 			}
@@ -440,6 +442,10 @@ func applyThinkingDocCore(doc *ojson.Doc, docValid bool, sourceBody []byte, mode
 	}
 	config = applyThinkingLevelMapping(config, modelInfo)
 
+	// 请求显式指定的等级（含 none、auto）由上游解释，不按模型能力降档。
+	if (responseTarget || providerFormat == "openai") && (isResponsesFormat(fromFormat) || fromFormat == "openai") && (config.Mode == ModeNone || config.Mode == ModeAuto) {
+		config = ThinkingConfig{Mode: ModeLevel, Level: ThinkingLevel(reasoningEffortFromConfig(config))}
+	}
 	// 5. Validate and normalize configuration
 	validated, err := ValidateConfig(config, modelInfo, fromFormat, providerFormat, suffixResult.HasSuffix)
 	if err != nil {
