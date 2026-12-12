@@ -40,6 +40,24 @@ func (s *Server) modelDetection() (*modeldetection.Runner, error) {
 	return s.modelDetectionRunner, nil
 }
 
+func (s *Server) modelDetectionReference(c *gin.Context) {
+	runner, err := s.modelDetection()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": err.Error()})
+		return
+	}
+	if c.Request.Method == http.MethodGet {
+		c.JSON(http.StatusOK, runner.Status())
+		return
+	}
+	updated, err := runner.Refresh(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": "模型检测指纹库更新失败"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"updated": updated, "reference": runner.Status()})
+}
+
 func (s *Server) getModelDetectionTargets(c *gin.Context) {
 	runner, err := s.modelDetection()
 	if err != nil {

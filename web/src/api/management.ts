@@ -13,6 +13,7 @@ import type {
   ModelDetectionProgress,
   ModelDetectionProtocol,
   ModelDetectionRecord,
+  ModelDetectionReference,
   ModelDetectionSummary,
   ModelDetectionTarget,
   ModelPrice,
@@ -149,6 +150,14 @@ export const requestDB = {
 // -------------------------------------------------------- model detection
 
 export const modelDetection = {
+  async reference(): Promise<ModelDetectionReference> {
+    const { data } = await client.get("/model-detection/reference");
+    return data;
+  },
+  async refreshReference(): Promise<{ updated: boolean; reference: ModelDetectionReference }> {
+    const { data } = await client.post("/model-detection/reference/refresh", null, { timeout: 0 });
+    return data;
+  },
   async targets(): Promise<{ targets: ModelDetectionTarget[]; credentials: ModelDetectionCredential[] }> {
     const { data } = await client.get("/model-detection/targets");
     return data;

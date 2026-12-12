@@ -305,6 +305,12 @@ export interface ModelInfo {
 
 export type ModelDetectionProtocol = "auto" | "responses" | "chat_completions" | "messages" | "gemini";
 
+export interface ModelDetectionReference {
+  built_at?: string;
+  checked_at?: string;
+  checking: boolean;
+  failed: boolean;
+}
 export interface ModelDetectionTarget {
   id: string;
   auth_id: string;

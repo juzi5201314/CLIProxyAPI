@@ -98,6 +98,8 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		"POST /v8/management/routing/model-definitions/refresh",
 		"POST /v8/management/models/refresh",
 		"GET /v8/management/model-detection/targets",
+		"GET /v8/management/model-detection/reference",
+		"POST /v8/management/model-detection/reference/refresh",
 		"POST /v8/management/model-detection/runs",
 		"GET /v8/management/model-detection/runs",
 		"GET /v8/management/model-detection/runs/:id",

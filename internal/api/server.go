@@ -467,6 +467,9 @@ func (s *Server) Stop(ctx context.Context) error {
 	log.Debug("Stopping API server...")
 	s.modelDetectionMu.Lock()
 	s.modelDetectionClosing = true
+	if s.modelDetectionRunner != nil {
+		s.modelDetectionRunner.Close()
+	}
 	s.modelDetectionMu.Unlock()
 
 	if s.keepAliveEnabled {

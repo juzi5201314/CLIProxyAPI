@@ -26,17 +26,15 @@ import (
 )
 
 type Runner struct {
-	executor      *handlers.BaseAPIHandler
-	store         *Store
-	dataPath      string
-	loadMu        sync.Mutex
-	detector      *lmfpd.Detector
+	executor *handlers.BaseAPIHandler
+	store    *Store
+	*ReferenceData
 	cachedModels  func(*coreauth.Auth) []*registry.ModelInfo
 	currentConfig func() *config.Config
 }
 
 func NewRunner(executor *handlers.BaseAPIHandler, store *Store, dataPath string, cachedModels func(*coreauth.Auth) []*registry.ModelInfo, currentConfig func() *config.Config) *Runner {
-	return &Runner{executor: executor, store: store, dataPath: dataPath, cachedModels: cachedModels, currentConfig: currentConfig}
+	return &Runner{executor: executor, store: store, ReferenceData: newReferenceData(dataPath, lmfpd.DefaultDataURLs), cachedModels: cachedModels, currentConfig: currentConfig}
 }
 
 func (r *Runner) Targets() ([]Target, []Credential, error) {
@@ -321,19 +319,6 @@ func (r *Runner) findTarget(request RunRequest) (Target, error) {
 		}
 	}
 	return Target{}, ErrTargetUnavailable
-}
-
-func (r *Runner) getDetector(ctx context.Context) (*lmfpd.Detector, error) {
-	r.loadMu.Lock()
-	defer r.loadMu.Unlock()
-	if r.detector != nil {
-		return r.detector, nil
-	}
-	detector, err := lmfpd.Load(ctx, lmfpd.LoadOptions{Cache: r.dataPath})
-	if err == nil {
-		r.detector = detector
-	}
-	return detector, err
 }
 
 func (r *Runner) requestSample(ctx context.Context, target Target, challenge lmfpd.Challenge, protocolID string, options Options, report func(string, int)) lmfpd.Sample {

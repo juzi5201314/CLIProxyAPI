@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Boxes, ChevronDown, Clock3, Copy, FileKey, History, LoaderCircle, Sparkles, Trophy } from "lucide-react";
+import { Boxes, ChevronDown, Clock3, Copy, FileKey, History, LoaderCircle, RefreshCw, Sparkles, Trophy } from "lucide-react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 
@@ -173,6 +173,49 @@ function DetectionModelSelector({ targets, selected, onSelect }: {
   );
 }
 
+const referenceKey = ["model-detection", "reference"] as const;
+
+function ReferenceStatus() {
+  const { t } = useTranslation();
+  const queryClient = useQueryClient();
+  const { data, isLoading, isError } = useQuery({
+    queryKey: referenceKey,
+    queryFn: modelDetection.reference,
+    refetchInterval: (query) => query.state.data?.checking ? 2_000 : 60_000,
+  });
+  const refresh = useMutation({
+    mutationFn: modelDetection.refreshReference,
+    onSuccess: ({ reference, updated }) => {
+      queryClient.setQueryData(referenceKey, reference);
+      toast.success(t(updated ? "modelDetection.referenceUpdated" : "modelDetection.referenceCurrent"));
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: referenceKey });
+      toast.error(t("modelDetection.referenceFailed"));
+    },
+  });
+  const checking = refresh.isPending || data?.checking;
+
+  return (
+    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1 text-xs text-muted-foreground" aria-live="polite">
+      {isLoading ? <Skeleton className="h-4 w-48" /> : isError ? (
+        <span>{t("modelDetection.referenceUnavailable")}</span>
+      ) : (
+        <>
+          <span>{data?.built_at ? t("modelDetection.referenceBuilt", { time: formatDate(data.built_at) }) : t("modelDetection.referenceEmpty")}</span>
+          {data?.checked_at ? <span>{t("modelDetection.referenceChecked", { time: formatDate(data.checked_at) })}</span> : null}
+          {data?.failed && !checking ? (
+            <span className="text-destructive">{t(data.built_at ? "modelDetection.referenceRetained" : "modelDetection.referenceFailed")}</span>
+          ) : null}
+        </>
+      )}
+      <Button variant="outline" size="sm" disabled={isLoading || checking} onClick={() => refresh.mutate()}>
+        {checking ? <LoaderCircle data-icon="inline-start" className="animate-spin" /> : <RefreshCw data-icon="inline-start" />}
+        {t(checking ? "modelDetection.referenceChecking" : "modelDetection.referenceCheck")}
+      </Button>
+    </div>
+  );
+}
 export function ModelDetectionPage() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -236,6 +279,7 @@ export function ModelDetectionPage() {
       queryClient.setQueryData(["model-detection", "run", record.id], record);
       void queryClient.invalidateQueries({ queryKey: ["model-detection", "runs"] });
     },
+    onSettled: () => void queryClient.invalidateQueries({ queryKey: referenceKey }),
   });
 
   const submitDetection = () => {
@@ -266,6 +310,7 @@ export function ModelDetectionPage() {
       <div className="flex flex-col gap-1">
         <h1 className="text-2xl font-semibold tracking-tight">{t("modelDetection.title")}</h1>
         <p className="text-sm text-muted-foreground">{t("modelDetection.subtitle")}</p>
+        <ReferenceStatus />
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col gap-4">
