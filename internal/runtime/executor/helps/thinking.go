@@ -14,7 +14,7 @@ import (
 // originalSourcePayload retains intent removed by an earlier interceptor.
 func ApplyThinkingWithSourcePayload(body, currentSourcePayload, originalSourcePayload []byte, model, fromFormat, toFormat, providerKey string) ([]byte, error) {
 	summary := translatedRequestSummaryConfig(body, currentSourcePayload, originalSourcePayload, model, fromFormat, toFormat)
-	return thinking.ApplyThinkingWithSummary(body, model, fromFormat, toFormat, providerKey, summary)
+	return thinking.ApplyThinkingWithSourceAndSummary(body, currentSourcePayload, model, fromFormat, toFormat, providerKey, summary)
 }
 
 // ApplyThinkingWithSourcePayloadDoc preserves summary visibility from the original
@@ -24,7 +24,7 @@ func ApplyThinkingWithSourcePayloadDoc(doc *ojson.Doc, currentSourcePayload, ori
 		return nil
 	}
 	summary := translatedRequestSummaryConfigDoc(doc, currentSourcePayload, originalSourcePayload, model, fromFormat, toFormat)
-	return thinking.ApplyThinkingWithSummaryDoc(doc, model, fromFormat, toFormat, providerKey, summary)
+	return thinking.ApplyThinkingWithSourceAndSummaryDoc(doc, currentSourcePayload, model, fromFormat, toFormat, providerKey, summary)
 }
 
 // translatedRequestSummaryConfig gives the translated target payload precedence

@@ -112,3 +112,22 @@ func stripThinkingFieldsDoc(doc *ojson.Doc, format string, keepTopLevelEffort ..
 	}
 	return modified
 }
+
+// Remove only the generated effort. Other reasoning fields, including the
+// client's summary preference, are independent of the model's level support.
+func stripDerivedEffortDoc(doc *ojson.Doc, provider string) (bool, error) {
+	path := "reasoning.effort"
+	if provider == "openai" {
+		path = "reasoning_effort"
+	}
+	if !doc.Get(path).Exists() {
+		return false, nil
+	}
+	if err := doc.Delete(path); err != nil {
+		return false, err
+	}
+	if provider != "openai" && len(doc.Get("reasoning").Map()) == 0 {
+		return true, doc.Delete("reasoning")
+	}
+	return true, nil
+}

@@ -288,12 +288,12 @@ func TestExecutorAdapterAppliesModelThinkingMetadataWithoutPluginApplier(t *test
 	if errNoThinking != nil {
 		t.Fatalf("Execute(no-thinking-model) error = %v", errNoThinking)
 	}
-	if ojson.GetBytesNoCopy(gotReq.Payload, "reasoning_effort").Exists() {
-		t.Fatalf("expected reasoning_effort to be stripped for non-thinking model; payload=%s", gotReq.Payload)
+	if got := ojson.GetBytesNoCopy(gotReq.Payload, "reasoning_effort").String(); got != "high" {
+		t.Fatalf("explicit reasoning_effort without model metadata = %q, want high; payload=%s", got, gotReq.Payload)
 	}
 }
 
-func TestExecutorAdapterValidatesThinkingAndClampsOrRejectsOutOfRange(t *testing.T) {
+func TestExecutorAdapterPassesExplicitLevelsAndValidatesBudgets(t *testing.T) {
 	const provider = "plugin-validation-thinking"
 	record := normalizeTestCapabilityRecord(capabilityRecord{id: "validation-thinking-plugin"})
 	host := newHostWithRecords(record)
@@ -324,42 +324,28 @@ func TestExecutorAdapterValidatesThinkingAndClampsOrRejectsOutOfRange(t *testing
 	}, []sdktranslator.Format{sdktranslator.FormatClaude}, []sdktranslator.Format{sdktranslator.FormatClaude})
 	adapter.provider = provider
 
-	// Invalid suffix ("bogus") -> rejected with ThinkingError.
-	_, errBogus := adapter.Execute(context.Background(), nil, coreexecutor.Request{
-		Model:   "my-model(bogus)",
-		Format:  sdktranslator.FormatClaude,
-		Payload: []byte(`{"model":"my-model(bogus)","max_tokens":16384,"messages":[{"role":"user","content":"hi"}]}`),
-	}, coreexecutor.Options{
-		SourceFormat:   sdktranslator.FormatClaude,
-		ResponseFormat: sdktranslator.FormatClaude,
-	})
-	var thinkingErr *thinking.ThinkingError
-	if !errors.As(errBogus, &thinkingErr) {
-		t.Fatalf("Execute(bogus) error = %v, want ThinkingError", errBogus)
+	// Both unregistered and canonical level names are explicit client choices.
+	for _, level := range []string{"bogus", "xhigh"} {
+		model := "my-model(" + level + ")"
+		_, errLevel := adapter.Execute(context.Background(), nil, coreexecutor.Request{
+			Model:   model,
+			Format:  sdktranslator.FormatClaude,
+			Payload: []byte(`{"model":"` + model + `","max_tokens":16384,"messages":[{"role":"user","content":"hi"}]}`),
+		}, coreexecutor.Options{
+			SourceFormat:   sdktranslator.FormatClaude,
+			ResponseFormat: sdktranslator.FormatClaude,
+		})
+		if errLevel != nil {
+			t.Fatalf("Execute(%s) error = %v", level, errLevel)
+		}
+		if executeCalls != 1 {
+			t.Fatalf("plugin Execute was called %d times on level %s, want 1", executeCalls, level)
+		}
+		if got := ojson.GetBytesNoCopy(gotReq.Payload, "output_config.effort").String(); got != level {
+			t.Fatalf("output_config.effort = %q, want %q; payload=%s", got, level, gotReq.Payload)
+		}
+		executeCalls = 0
 	}
-	if executeCalls != 0 {
-		t.Fatalf("plugin Execute was called %d times on bogus suffix", executeCalls)
-	}
-
-	// Valid canonical level suffix beyond declared Thinking.Levels -> passed through verbatim.
-	_, errLevel := adapter.Execute(context.Background(), nil, coreexecutor.Request{
-		Model:   "my-model(xhigh)",
-		Format:  sdktranslator.FormatClaude,
-		Payload: []byte(`{"model":"my-model(xhigh)","max_tokens":16384,"messages":[{"role":"user","content":"hi"}]}`),
-	}, coreexecutor.Options{
-		SourceFormat:   sdktranslator.FormatClaude,
-		ResponseFormat: sdktranslator.FormatClaude,
-	})
-	if errLevel != nil {
-		t.Fatalf("Execute(xhigh) error = %v", errLevel)
-	}
-	if executeCalls != 1 {
-		t.Fatalf("plugin Execute was called %d times on canonical level xhigh, want 1", executeCalls)
-	}
-	if got := ojson.GetBytesNoCopy(gotReq.Payload, "output_config.effort").String(); got != "xhigh" {
-		t.Fatalf("passthrough output_config.effort = %q, want xhigh; payload=%s", got, gotReq.Payload)
-	}
-	executeCalls = 0
 
 	// Out-of-range budget in request body -> rejected with ThinkingError (ErrBudgetOutOfRange).
 	_, errBudget := adapter.Execute(context.Background(), nil, coreexecutor.Request{
@@ -370,7 +356,7 @@ func TestExecutorAdapterValidatesThinkingAndClampsOrRejectsOutOfRange(t *testing
 		SourceFormat:   sdktranslator.FormatClaude,
 		ResponseFormat: sdktranslator.FormatClaude,
 	})
-	thinkingErr = nil
+	var thinkingErr *thinking.ThinkingError
 	if !errors.As(errBudget, &thinkingErr) || thinkingErr.Code != thinking.ErrBudgetOutOfRange {
 		t.Fatalf("Execute(budget 9000 in body) error = %v, want ThinkingError(%s)", errBudget, thinking.ErrBudgetOutOfRange)
 	}

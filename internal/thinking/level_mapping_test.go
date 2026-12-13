@@ -134,3 +134,46 @@ func TestApplyThinkingWithModelInfo_ThinkingLevelMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestExplicitLevelsAndTranslatedBudgets(t *testing.T) {
+	limited := &registry.ThinkingSupport{Levels: []string{"low", "high"}}
+	for _, tc := range []struct {
+		name, from, source, translated string
+		support                        *registry.ThinkingSupport
+		want                           string
+	}{
+		{"explicit effort without capabilities", "claude", `{"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}`, "high", nil, "high"},
+		{"budget without capabilities", "claude", `{"thinking":{"type":"enabled","budget_tokens":16384}}`, "high", nil, ""},
+		{"explicit mapped effort", "claude", `{"output_config":{"effort":"medium"}}`, "medium", limited, "none"},
+		{"budget uses nearest supported level", "claude", `{"thinking":{"type":"enabled","budget_tokens":8192}}`, "medium", limited, "low"},
+		{"translated budget without source", "claude", "", "medium", limited, "low"},
+		{"translated effort without source or capabilities", "gemini", "", "medium", nil, ""},
+		{"explicit auto", "gemini", `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"auto"}}}`, "auto", limited, "auto"},
+		{"dynamic budget", "gemini", `{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}}}`, "auto", limited, "low"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &registry.ModelInfo{ID: "target", Thinking: tc.support, ThinkingLevelMapping: map[string]string{"medium": "none"}}
+			body := []byte(`{"reasoning_effort":"` + tc.translated + `"}`)
+			out, err := thinking.ApplyThinkingWithModelInfo(body, []byte(tc.source), info.ID, tc.from, "openai", "openai", info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := ojson.GetBytes(out, "reasoning_effort"); got.Exists() != (tc.want != "") || got.String() != tc.want {
+				t.Fatalf("reasoning_effort = %s, want %q; body=%s", got.Raw, tc.want, out)
+			}
+		})
+	}
+}
+
+func TestTranslatedBudgetPreservesResponsesSummary(t *testing.T) {
+	info := &registry.ModelInfo{ID: "no-level-metadata"}
+	source := []byte(`{"generationConfig":{"thinkingConfig":{"thinkingBudget":8192}}}`)
+	body := []byte(`{"reasoning":{"effort":"medium","summary":"auto"}}`)
+	out, err := thinking.ApplyThinkingWithFallbackModelInfoAndSummary(body, source, info.ID, "gemini", "codex", "codex", info, thinking.SummaryConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ojson.GetBytes(out, "reasoning.effort").Exists() || ojson.GetBytes(out, "reasoning.summary").String() != "auto" {
+		t.Fatalf("only the derived effort should be removed: %s", out)
+	}
+}

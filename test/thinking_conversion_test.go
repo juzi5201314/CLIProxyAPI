@@ -55,7 +55,7 @@ func registerTestModelsForProviders(t *testing.T, prefix string) {
 }
 
 // TestThinkingE2EMatrix_Suffix tests the thinking configuration transformation using model name suffix.
-// Data flow: Input JSON → TranslateRequest → ApplyThinking → Validate Output
+// Data flow: Input JSON → TranslateRequest → ApplyThinkingWithSourceAndSummary → Validate Output
 // No helper functions are used; all test data is inline.
 func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 	uid := fmt.Sprintf("thinking-e2e-suffix-%d", time.Now().UnixNano())
@@ -97,7 +97,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			expectValue: "xhigh",
 			expectErr:   false,
 		},
-		// Case 4: Level none → clamped to minimal (ZeroAllowed=false)
+		// Case 4: An explicit none suffix is not a zero budget.
 		{
 			name:        "4",
 			from:        "openai",
@@ -105,10 +105,10 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			model:       "level-model(none)",
 			inputJSON:   `{"model":"level-model(none)","messages":[{"role":"user","content":"hi"}]}`,
 			expectField: "reasoning.effort",
-			expectValue: "minimal",
+			expectValue: "none",
 			expectErr:   false,
 		},
-		// Case 5: Level auto → DynamicAllowed=false → medium (mid-range)
+		// Case 5: An explicit auto suffix is not a dynamic budget.
 		{
 			name:        "5",
 			from:        "openai",
@@ -116,7 +116,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			model:       "level-model(auto)",
 			inputJSON:   `{"model":"level-model(auto)","messages":[{"role":"user","content":"hi"}]}`,
 			expectField: "reasoning.effort",
-			expectValue: "medium",
+			expectValue: "auto",
 			expectErr:   false,
 		},
 		// Case 6: No suffix from gemini → injected default → medium
@@ -254,7 +254,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			includeThoughts: "",
 			expectErr:       false,
 		},
-		// Case 17A: auto → medium → clamped to low when low/high are equally close
+		// Case 17A: An explicit level bypasses the model's level subset.
 		{
 			name:        "17A",
 			from:        "openai",
@@ -262,8 +262,28 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 			model:       "level-subset-model(auto)",
 			inputJSON:   `{"model":"level-subset-model(auto)","messages":[{"role":"user","content":"hi"}]}`,
 			expectField: "reasoning.effort",
-			expectValue: "low",
+			expectValue: "auto",
 			expectErr:   false,
+		},
+		// Case 17B: A numeric -1 budget still clamps the generated midpoint to low.
+		{
+			name:        "17B",
+			from:        "openai",
+			to:          "codex",
+			model:       "level-subset-model(-1)",
+			inputJSON:   `{"model":"level-subset-model(-1)","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}`,
+			expectField: "reasoning.effort",
+			expectValue: "low",
+		},
+		// Case 17C: A zero budget uses the minimum supported level.
+		{
+			name:        "17C",
+			from:        "openai",
+			to:          "codex",
+			model:       "level-subset-model(0)",
+			inputJSON:   `{"model":"level-subset-model(0)","messages":[{"role":"user","content":"hi"}]}`,
+			expectField: "reasoning.effort",
+			expectValue: "low",
 		},
 
 		// gemini-budget-model (Min=128, Max=20000, ZeroAllowed=false, DynamicAllowed=true)
@@ -1100,7 +1120,7 @@ func TestThinkingE2EMatrix_Suffix(t *testing.T) {
 }
 
 // TestThinkingE2EMatrix_Body tests the thinking configuration transformation using request body parameters.
-// Data flow: Input JSON with thinking params → TranslateRequest → ApplyThinking → Validate Output
+// Data flow: Input JSON with thinking params → TranslateRequest → ApplyThinkingWithSourceAndSummary → Validate Output
 func TestThinkingE2EMatrix_Body(t *testing.T) {
 	uid := fmt.Sprintf("thinking-e2e-body-%d", time.Now().UnixNano())
 	registerTestModelsForProviders(t, uid)
@@ -1141,7 +1161,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			expectValue: "xhigh",
 			expectErr:   false,
 		},
-		// Case 4: reasoning_effort=none → clamped to minimal
+		// Case 4: Preserve explicit reasoning_effort=none.
 		{
 			name:        "4",
 			from:        "openai",
@@ -1149,10 +1169,10 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			model:       "level-model",
 			inputJSON:   `{"model":"level-model","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"}`,
 			expectField: "reasoning.effort",
-			expectValue: "minimal",
+			expectValue: "none",
 			expectErr:   false,
 		},
-		// Case 5: reasoning_effort=auto → medium (DynamicAllowed=false)
+		// Case 5: Preserve explicit reasoning_effort=auto.
 		{
 			name:        "5",
 			from:        "openai",
@@ -1160,7 +1180,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			model:       "level-model",
 			inputJSON:   `{"model":"level-model","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"auto"}`,
 			expectField: "reasoning.effort",
-			expectValue: "medium",
+			expectValue: "auto",
 			expectErr:   false,
 		},
 		// Case 6: No param from gemini → injected default → medium
@@ -1185,7 +1205,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			expectValue: "medium",
 			expectErr:   false,
 		},
-		// Case 8: thinkingBudget=64000 → xhigh passed through verbatim
+		// Case 8: thinkingBudget=64000 → xhigh clamped to high
 		{
 			name:        "8",
 			from:        "gemini",
@@ -1193,7 +1213,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			model:       "level-model",
 			inputJSON:   `{"model":"level-model","contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":64000}}}`,
 			expectField: "reasoning.effort",
-			expectValue: "xhigh",
+			expectValue: "high",
 			expectErr:   false,
 		},
 		// Case 9: thinkingBudget=0 → clamped to minimal
@@ -1239,7 +1259,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			expectValue: "medium",
 			expectErr:   false,
 		},
-		// Case 13: thinking.budget_tokens=64000 → xhigh passed through verbatim
+		// Case 13: thinking.budget_tokens=64000 → xhigh clamped to high
 		{
 			name:        "13",
 			from:        "claude",
@@ -1247,7 +1267,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			model:       "level-model",
 			inputJSON:   `{"model":"level-model","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":64000}}`,
 			expectField: "reasoning_effort",
-			expectValue: "xhigh",
+			expectValue: "high",
 			expectErr:   false,
 		},
 		// Case 14: thinking.budget_tokens=0 → clamped to minimal
@@ -1275,7 +1295,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 
 		// level-subset-model (Levels=low/high, ZeroAllowed=false, DynamicAllowed=false)
 
-		// Case 16: thinkingBudget=8192 → medium passed through verbatim
+		// Case 16: The translated midpoint is derived from a budget, not an explicit level.
 		{
 			name:        "16",
 			from:        "gemini",
@@ -1283,7 +1303,7 @@ func TestThinkingE2EMatrix_Body(t *testing.T) {
 			model:       "level-subset-model",
 			inputJSON:   `{"model":"level-subset-model","contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":8192}}}`,
 			expectField: "reasoning_effort",
-			expectValue: "medium",
+			expectValue: "low",
 			expectErr:   false,
 		},
 		// Case 17: thinking.budget_tokens=1 → minimal → clamped to low
@@ -2442,7 +2462,7 @@ func TestThinkingE2EProviderTargets(t *testing.T) {
 			model:       "xai-level-model",
 			inputJSON:   `{"model":"xai-level-model","contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":32768}}}`,
 			expectField: "reasoning.effort",
-			expectValue: "xhigh",
+			expectValue: "high",
 		},
 		{
 			name:        "X9",
@@ -2503,7 +2523,7 @@ func TestThinkingE2EProviderTargets(t *testing.T) {
 			model:       "level-model",
 			inputJSON:   `{"model":"level-model","input":"hi","reasoning":{"effort":"none"}}`,
 			expectField: "reasoning_effort",
-			expectValue: "minimal",
+			expectValue: "none",
 		},
 		{
 			name:         "R3",
@@ -2584,7 +2604,7 @@ func TestThinkingE2EInteractionsMatrix(t *testing.T) {
 			expectField: "generation_config.thinking_level",
 			expectValue: "high",
 		},
-		// A level the model does not publish falls back to its highest level.
+		// An explicit level passes through even if the model does not publish it.
 		{
 			name:        "IN5",
 			from:        "openai",
@@ -2592,7 +2612,7 @@ func TestThinkingE2EInteractionsMatrix(t *testing.T) {
 			model:       "level-subset-model",
 			inputJSON:   `{"model":"level-subset-model","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"}`,
 			expectField: "generation_config.thinking_level",
-			expectValue: "high",
+			expectValue: "xhigh",
 		},
 		// Interactions cannot fully disable this model, so thinking clamps to the
 		// lowest documented level. Summary visibility remains omitted unless the
@@ -3074,13 +3094,15 @@ func TestThinkingE2EClaudeAdaptive_Body(t *testing.T) {
 			expectValue: "max",
 			expectErr:   false,
 		},
+		// Explicit client effort survives even without model capability metadata.
 		{
 			name:        "C7",
 			from:        "claude",
 			to:          "openai",
 			model:       "no-thinking-model",
 			inputJSON:   `{"model":"no-thinking-model","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}`,
-			expectField: "",
+			expectField: "reasoning_effort",
+			expectValue: "high",
 			expectErr:   false,
 		},
 
@@ -3446,18 +3468,22 @@ func runThinkingTests(t *testing.T, cases []thinkingTestCase) {
 				translateTo = "codex"
 			}
 
+			source := []byte(tc.inputJSON)
 			body := sdktranslator.TranslateRequest(
 				sdktranslator.FromString(tc.from),
 				sdktranslator.FromString(translateTo),
 				baseModel,
-				[]byte(tc.inputJSON),
+				source,
 				true,
 			)
 			if applyTo == "claude" {
 				body, _ = ojson.SetBytes(body, "max_tokens", 200000)
 			}
 
-			body, err := thinking.ApplyThinking(body, tc.model, tc.from, applyTo, applyTo)
+			// As in the executors, retain the source to distinguish an explicit
+			// effort from a budget translated to the same target field.
+			summary := thinking.ExtractSummaryConfig(body, applyTo)
+			body, err := thinking.ApplyThinkingWithSourceAndSummary(body, source, tc.model, tc.from, applyTo, applyTo, summary)
 
 			if tc.expectErr {
 				if err == nil {
