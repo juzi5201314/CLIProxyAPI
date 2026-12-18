@@ -356,6 +356,9 @@ func (h *Handler) PatchAuthFileFields(c *gin.Context) {
 			return
 		}
 	}
+	if authPatchAffectsModels(req) {
+		h.clearCachedModels(updatedAuth)
+	}
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
@@ -561,6 +564,54 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 					targetAuth.Metadata["fingerprint_profile"] = profile
 				}
 			}
+		} else if fieldPath == "models" {
+			if value == nil {
+				delete(targetAuth.Metadata, "models")
+			} else {
+				parsedModels, errModels := coreauth.ParseCredentialModelsRaw(value)
+				if errModels != nil {
+					return &authFileFieldPatchError{message: errModels.Error()}
+				}
+				if len(parsedModels) == 0 {
+					delete(targetAuth.Metadata, "models")
+				} else {
+					targetAuth.Metadata["models"] = parsedModels
+				}
+			}
+			if _, explicitLegacy := req["openapi_models"]; !explicitLegacy {
+				delete(targetAuth.Metadata, "openapi_models")
+				delete(targetAuth.Metadata, "openapi-models")
+			}
+		} else if rootAuthFileField(fieldPath) == "models" {
+			return &authFileFieldPatchError{message: "models does not support nested fields"}
+		} else if fieldPath == "openapi" {
+			if value == nil {
+				delete(targetAuth.Metadata, "openapi")
+			} else {
+				enabled, okBool := authFileBoolValue(value)
+				if !okBool {
+					return &authFileFieldPatchError{message: "openapi must be a boolean or null"}
+				}
+				targetAuth.Metadata["openapi"] = enabled
+			}
+		} else if rootAuthFileField(fieldPath) == "openapi" {
+			return &authFileFieldPatchError{message: "openapi does not support nested fields"}
+		} else if fieldPath == "openapi_location" {
+			if value == nil {
+				delete(targetAuth.Metadata, "openapi_location")
+			} else {
+				rawLocation, okString := value.(string)
+				if !okString {
+					return &authFileFieldPatchError{message: "openapi_location must be a string or null"}
+				}
+				if trimmed := strings.TrimSpace(rawLocation); trimmed == "" {
+					delete(targetAuth.Metadata, "openapi_location")
+				} else {
+					targetAuth.Metadata["openapi_location"] = trimmed
+				}
+			}
+		} else if rootAuthFileField(fieldPath) == "openapi_location" {
+			return &authFileFieldPatchError{message: "openapi_location does not support nested fields"}
 		} else if fieldPath == "request_scoped_errors" {
 			if value == nil {
 				delete(targetAuth.Metadata, "request_scoped_errors")
@@ -866,6 +917,28 @@ func syncAuthFileMetadataFields(auth *coreauth.Auth, touchedRoots map[string]str
 	} else if _, ok := touchedRoots["id_token"]; ok {
 		syncAuthFilePlanTypeAttribute(auth)
 	}
+	if hasAnyTouchedRoot(touchedRoots, "models", "model_aliases", "openapi_models", "openapi", "openapi_location") {
+		coreauth.ApplyAuthCustomModelsMetadata(auth, auth.Metadata)
+	}
+}
+
+func hasAnyTouchedRoot(touched map[string]struct{}, roots ...string) bool {
+	for _, root := range roots {
+		if _, ok := touched[root]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func authPatchAffectsModels(req map[string]json.RawMessage) bool {
+	for key := range req {
+		switch rootAuthFileField(key) {
+		case "models", "model_aliases", "openapi_models", "excluded_models", "prefix", "plan_type", "id_token":
+			return true
+		}
+	}
+	return false
 }
 
 func decodeAuthFileRequestScopedErrors(raw json.RawMessage) ([]config.RequestScopedErrorRule, error) {

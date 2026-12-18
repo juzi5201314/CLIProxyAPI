@@ -79,6 +79,9 @@ function getProviderTheme(provider?: string) {
   if (p.includes("gemini")) {
     return "border-cyan-200/90 bg-cyan-50/70 text-cyan-700 dark:border-cyan-900/60 dark:bg-cyan-950/40 dark:text-cyan-300";
   }
+  if (p === "vertex") {
+    return "border-teal-200/90 bg-teal-50/70 text-teal-700 dark:border-teal-900/60 dark:bg-teal-950/40 dark:text-teal-300";
+  }
   if (p.includes("openai")) {
     return "border-emerald-200/90 bg-emerald-50/70 text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300";
   }
@@ -378,7 +381,8 @@ export function AuthFilesPage() {
           regex.test(e.account_type ?? "") ||
           regex.test(q.plan) ||
           regex.test(e.status_message ?? "") ||
-          regex.test(e.status ?? "")
+          regex.test(e.status ?? "") ||
+          (e.models ?? []).some((m) => regex.test(m.name) || regex.test(m.alias ?? ""))
         );
       });
     }
@@ -966,6 +970,7 @@ function CredentialCard({
             </Badge>
             <StatusBadge entry={entry} />
             <ServiceTierBadge tier={entry.service_tier} compact />
+            <CustomModelsBadge count={entry.models?.length ?? 0} compact />
           </div>
           <Switch checked={!entry.disabled} onCheckedChange={(checked) => onToggleStatus(entry, !checked)} />
         </div>
@@ -1007,6 +1012,7 @@ function CredentialCard({
           </Badge>
           <StatusBadge entry={entry} />
           <ServiceTierBadge tier={entry.service_tier} />
+          <CustomModelsBadge count={entry.models?.length ?? 0} />
         </div>
         <button
           onClick={copyFilename}
@@ -1379,6 +1385,22 @@ function ServiceTierBadge({ tier, compact }: { tier?: string; compact?: boolean 
     >
       {isFast ? <Zap className={compact ? "size-2.5" : "size-3"} /> : null}
       {label}
+    </span>
+  );
+}
+
+function CustomModelsBadge({ count, compact }: { count: number; compact?: boolean }) {
+  const { t } = useTranslation();
+  if (count <= 0) return null;
+  return (
+    <span
+      title={t("authFiles.customModelsBadgeHint", { count })}
+      className={cn(
+        "inline-flex items-center rounded border border-teal-200 bg-teal-50 font-mono font-medium text-teal-700 dark:border-teal-900/50 dark:bg-teal-950/40 dark:text-teal-300 shrink-0",
+        compact ? "px-1 py-0 text-[10px]" : "px-1.5 py-0.5 text-[11px]",
+      )}
+    >
+      +{count} {t("authFiles.customModelsBadgeShort")}
     </span>
   );
 }

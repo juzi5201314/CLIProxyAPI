@@ -24,9 +24,10 @@ import {
 import { DetailList, JsonView, SectionCard } from "@/components/shared/misc";
 import { EditorSection, HeadersEditor, ServiceTierSelect, SwitchRow } from "@/components/providers/compat-editor";
 import { ExcludedModelsEditor, NumberValue, ScopedErrorsEditor } from "@/components/providers/model-editor";
+import { CredentialCustomModelsEditor, normalizeCredentialModels } from "@/components/auth-files/custom-models-editor";
 import { credentials } from "@/api/management";
-import { errMessage, type AuthFileEntry } from "@/api/types";
-import { getCachedModels, saveCachedModels } from "@/lib/models-cache";
+import { errMessage, type AuthFileEntry, type CredentialModelEntry } from "@/api/types";
+import { clearCachedModels, getCachedModels, saveCachedModels } from "@/lib/models-cache";
 
 const NON_SERVICE_TIER_PROVIDERS = new Set(["antigravity", "devin", "gemini-cli"]);
 const FINGERPRINT_PROFILE_PROVIDERS = new Set(["claude", "kimi", "kimi-ai", "kimi.ai", "kimi.com"]);
@@ -45,7 +46,10 @@ interface CredentialDraft {
   disable_codex_cloaking: boolean | undefined;
   use_siwc: boolean;
   fingerprint_profile: string | undefined;
+  openapi: boolean | undefined;
+  openapi_location: string;
   headers: Record<string, string>;
+  models: CredentialModelEntry[];
   excluded_models: string[];
   request_scoped_errors: unknown[] | undefined;
 }
@@ -93,7 +97,10 @@ function createInitialDraft(entry: AuthFileEntry): CredentialDraft {
     disable_codex_cloaking: typeof entry.disable_codex_cloaking === "boolean" ? entry.disable_codex_cloaking : undefined,
     use_siwc: Boolean(entry.use_siwc),
     fingerprint_profile: normalizeFingerprintProfile(entry.fingerprint_profile),
+    openapi: typeof entry.openapi === "boolean" ? entry.openapi : undefined,
+    openapi_location: entry.openapi_location ?? "",
     headers: normalizeHeadersRecord(entry.headers),
+    models: normalizeCredentialModels(entry.models),
     excluded_models: normalizeExcludedModels(entry.excluded_models),
     request_scoped_errors:
       Array.isArray(entry.request_scoped_errors) && entry.request_scoped_errors.length > 0
@@ -111,6 +118,7 @@ function buildPatchFields(
     supportsCodexCloaking: boolean;
     supportsSIWC: boolean;
     supportsFingerprintProfile: boolean;
+    isVertex: boolean;
   },
 ): Record<string, unknown> {
   const fields: Record<string, unknown> = {};
@@ -178,6 +186,17 @@ function buildPatchFields(
     }
   }
 
+  if (capabilities.isVertex) {
+    if (draft.openapi !== initial.openapi) {
+      fields.openapi = draft.openapi ?? null;
+    }
+    const nextLoc = draft.openapi_location.trim();
+    const initLoc = initial.openapi_location.trim();
+    if (nextLoc !== initLoc) {
+      fields.openapi_location = nextLoc || null;
+    }
+  }
+
   // applyAuthFileHeadersPatch merges keys and deletes any key whose value is "".
   const nextHeaders = normalizeHeadersRecord(draft.headers);
   const headersPatch: Record<string, string> = {};
@@ -193,6 +212,11 @@ function buildPatchFields(
   }
   if (Object.keys(headersPatch).length > 0) {
     fields.headers = headersPatch;
+  }
+
+  const nextModels = normalizeCredentialModels(draft.models);
+  if (JSON.stringify(nextModels) !== JSON.stringify(initial.models)) {
+    fields.models = nextModels.length > 0 ? nextModels : null;
   }
 
   const nextExcluded = normalizeExcludedModels(draft.excluded_models);
@@ -231,6 +255,7 @@ export function CredentialSettingsSheet({
   const provider = (entry.provider || entry.type || "").toLowerCase().trim();
   const isCodex = provider === "codex";
   const isXAI = provider === "xai";
+  const isVertex = provider === "vertex";
   const capabilities = useMemo(
     () => ({
       supportsServiceTier: !NON_SERVICE_TIER_PROVIDERS.has(provider),
@@ -238,8 +263,9 @@ export function CredentialSettingsSheet({
       supportsCodexCloaking: isCodex || isXAI,
       supportsSIWC: isCodex && Boolean(entry.siwc_bound),
       supportsFingerprintProfile: FINGERPRINT_PROFILE_PROVIDERS.has(provider),
+      isVertex,
     }),
-    [provider, isCodex, isXAI, entry.siwc_bound],
+    [provider, isCodex, isXAI, isVertex, entry.siwc_bound],
   );
   const isEditable = !entry.runtime_only;
 
@@ -311,6 +337,18 @@ export function CredentialSettingsSheet({
     setSaving(true);
     try {
       await credentials.setFields(entry.name, pendingFields);
+      if ("models" in pendingFields || "excluded_models" in pendingFields || "prefix" in pendingFields) {
+        const cacheKeys = [entry.auth_index, entry.id, entry.name];
+        clearCachedModels(cacheKeys);
+        try {
+          const refreshed = await credentials.models(entry.name);
+          const ids = refreshed.map((model) => model.id);
+          setModels(ids);
+          saveCachedModels(cacheKeys, ids);
+        } catch {
+          // Best-effort refresh; server registry is already updated.
+        }
+      }
       toast.success(t("common.saved"));
       onChanged();
       onClose();
@@ -557,6 +595,44 @@ export function CredentialSettingsSheet({
                       }
                     />
                   ) : null}
+
+                  {capabilities.isVertex ? (
+                    <>
+                      <SwitchRow
+                        label={t("authFiles.vertexOpenAPI")}
+                        hint={t("authFiles.vertexOpenAPIHint")}
+                        control={
+                          <Select
+                            value={draft.openapi === undefined ? "unset" : draft.openapi ? "on" : "off"}
+                            onValueChange={(value) =>
+                              patchDraft("openapi", value === "unset" ? undefined : value === "on")
+                            }
+                          >
+                            <SelectTrigger className="h-8 w-44 text-xs">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="unset">{t("providers.openapiFollowShort")}</SelectItem>
+                              <SelectItem value="on">{t("providers.openapiOnShort")}</SelectItem>
+                              <SelectItem value="off">{t("providers.openapiOffShort")}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        }
+                      />
+                      <SwitchRow
+                        label={t("authFiles.vertexOpenAPILocation")}
+                        hint={t("authFiles.vertexOpenAPILocationHint")}
+                        control={
+                          <Input
+                            className="h-8 w-44 font-mono text-xs"
+                            value={draft.openapi_location}
+                            placeholder="global"
+                            onChange={(event) => patchDraft("openapi_location", event.target.value)}
+                          />
+                        }
+                      />
+                    </>
+                  ) : null}
                 </div>
               </EditorSection>
 
@@ -564,6 +640,14 @@ export function CredentialSettingsSheet({
                 headers={draft.headers}
                 onChange={(headers) => patchDraft("headers", headers)}
               />
+
+              <EditorSection title={t("authFiles.customModels")} hint={t("authFiles.customModelsHint")}>
+                <CredentialCustomModelsEditor
+                  models={draft.models}
+                  isVertex={capabilities.isVertex}
+                  onChange={(next) => patchDraft("models", next)}
+                />
+              </EditorSection>
 
               <EditorSection title={t("providers.excludedModels")} hint={t("providers.excludedEntryHint")}>
                 <ExcludedModelsEditor

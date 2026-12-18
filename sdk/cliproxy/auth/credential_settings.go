@@ -115,7 +115,8 @@ func ApplyAuthWebsocketsMetadata(auth *Auth, metadata map[string]any) {
 }
 
 // ApplyAuthRuntimeMetadata synchronizes per-credential runtime override attributes
-// (service_tier, disable_codex_cloaking, websockets) from metadata onto auth.Attributes.
+// (service_tier, disable_codex_cloaking, websockets, custom models, model aliases,
+// and Vertex OpenAPI settings) from metadata onto auth.Attributes.
 func ApplyAuthRuntimeMetadata(auth *Auth, metadata map[string]any) {
 	if auth == nil {
 		return
@@ -123,6 +124,7 @@ func ApplyAuthRuntimeMetadata(auth *Auth, metadata map[string]any) {
 	ApplyAuthServiceTierMetadata(auth, metadata)
 	ApplyAuthCodexDisableCloakingMetadata(auth, metadata)
 	ApplyAuthWebsocketsMetadata(auth, metadata)
+	ApplyAuthCustomModelsMetadata(auth, metadata)
 }
 
 func serviceTierFromMetadata(metadata map[string]any) string {

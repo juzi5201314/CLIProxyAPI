@@ -43,6 +43,24 @@ export function saveCachedModels(
   }
 }
 
+export function clearCachedModels(keys: (string | undefined)[]): void {
+  const current = loadCachedModelsMap();
+  let changed = false;
+  for (const k of keys) {
+    const trimmed = k ? String(k).trim() : "";
+    if (trimmed && trimmed in current) {
+      delete current[trimmed];
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  try {
+    localStorage.setItem(LOCAL_STORAGE_MODELS_KEY, JSON.stringify(current));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 export function getCachedModels(key?: string): string[] | null {
   if (!key) return null;
   const all = loadCachedModelsMap();

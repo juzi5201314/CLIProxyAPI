@@ -3,7 +3,6 @@ package management
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,12 +11,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 )
 
 // SyncAuthFileModels actively queries upstream for the latest models supported
@@ -68,13 +68,20 @@ func (h *Handler) SyncAuthFileModels(c *gin.Context) {
 		return
 	}
 
+	cfg := h.configSnapshot()
+	effectiveModels := coreauth.ApplyOAuthCredentialModelPipeline(cfg, targetAuth, models)
+
 	// Record in memory cache
-	h.recordCachedModels(targetAuth, models)
+	h.recordCachedModels(targetAuth, effectiveModels)
 
 	// Register in global registry
 	reg := registry.GetGlobalRegistry()
-	if reg != nil && targetAuth.ID != "" && targetAuth.Provider != "" && len(models) > 0 {
-		reg.RegisterClient(targetAuth.ID, targetAuth.Provider, models)
+	if reg != nil && targetAuth.ID != "" && targetAuth.Provider != "" && !targetAuth.Disabled && targetAuth.Status != coreauth.StatusDisabled {
+		if len(effectiveModels) > 0 {
+			reg.RegisterClient(targetAuth.ID, targetAuth.Provider, effectiveModels)
+		} else {
+			reg.UnregisterClient(targetAuth.ID)
+		}
 	}
 
 	// Persist into auth file metadata
@@ -102,9 +109,14 @@ func (h *Handler) SyncAuthFileModels(c *gin.Context) {
 				continue
 			}
 			if isSameProviderAndType(targetAuth, peer) {
-				h.recordCachedModels(peer, models)
-				if reg != nil && peer.ID != "" && peer.Provider != "" && len(models) > 0 && !peer.Disabled && peer.Status != coreauth.StatusDisabled {
-					reg.RegisterClient(peer.ID, peer.Provider, models)
+				peerModels := coreauth.ApplyOAuthCredentialModelPipeline(cfg, peer, models)
+				h.recordCachedModels(peer, peerModels)
+				if reg != nil && peer.ID != "" && peer.Provider != "" && !peer.Disabled && peer.Status != coreauth.StatusDisabled {
+					if len(peerModels) > 0 {
+						reg.RegisterClient(peer.ID, peer.Provider, peerModels)
+					} else {
+						reg.UnregisterClient(peer.ID)
+					}
 				}
 				_, _, _ = h.authManager.Modify(ctx, peer.ID, peer.RegistrationEpoch, func(current *coreauth.Auth) error {
 					if current.Metadata == nil {
@@ -119,8 +131,8 @@ func (h *Handler) SyncAuthFileModels(c *gin.Context) {
 		}
 	}
 
-	result := make([]gin.H, 0, len(models))
-	for _, m := range models {
+	result := make([]gin.H, 0, len(effectiveModels))
+	for _, m := range effectiveModels {
 		if m == nil || m.ID == "" {
 			continue
 		}
@@ -207,6 +219,26 @@ func (h *Handler) recordCachedModels(auth *coreauth.Auth, models []*registry.Mod
 	}
 	if auth.FileName != "" {
 		h.cachedModels[auth.FileName] = models
+	}
+}
+
+func (h *Handler) clearCachedModels(auth *coreauth.Auth) {
+	if h == nil || auth == nil {
+		return
+	}
+	h.cachedModelsMu.Lock()
+	defer h.cachedModelsMu.Unlock()
+	if h.cachedModels == nil {
+		return
+	}
+	if auth.ID != "" {
+		delete(h.cachedModels, auth.ID)
+	}
+	if auth.Index != "" {
+		delete(h.cachedModels, auth.Index)
+	}
+	if auth.FileName != "" {
+		delete(h.cachedModels, auth.FileName)
 	}
 }
 
@@ -400,7 +432,7 @@ func (h *Handler) fetchAntigravityUpstreamModels(ctx context.Context, auth *core
 		return nil, fmt.Errorf("read antigravity response: %w", errRead)
 	}
 
-	modelsVal := gjson.GetBytes(respData, "models")
+	modelsVal := ojson.GetBytes(respData, "models")
 	if !modelsVal.Exists() || !modelsVal.IsObject() {
 		// Fallback to static if models object missing
 		if catalog := registry.GetAntigravityModels(); len(catalog) > 0 {
@@ -450,7 +482,7 @@ func (h *Handler) fetchCodexUpstreamModels(ctx context.Context, auth *coreauth.A
 				if resp.StatusCode == http.StatusOK {
 					data, errRead := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 					if errRead == nil {
-						rawModels := gjson.GetBytes(data, "models").Array()
+						rawModels := ojson.GetBytes(data, "models").Array()
 						if len(rawModels) > 0 {
 							var models []*registry.ModelInfo
 							seen := make(map[string]bool)
@@ -520,7 +552,7 @@ func (h *Handler) fetchClaudeUpstreamModels(ctx context.Context, auth *coreauth.
 				if resp.StatusCode == http.StatusOK {
 					data, errRead := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 					if errRead == nil {
-						rawModels := gjson.GetBytes(data, "data").Array()
+						rawModels := ojson.GetBytes(data, "data").Array()
 						if len(rawModels) > 0 {
 							var models []*registry.ModelInfo
 							seen := make(map[string]bool)
@@ -574,7 +606,7 @@ func (h *Handler) fetchGeminiUpstreamModels(ctx context.Context, auth *coreauth.
 				if resp.StatusCode == http.StatusOK {
 					data, errRead := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 					if errRead == nil {
-						rawModels := gjson.GetBytes(data, "models").Array()
+						rawModels := ojson.GetBytes(data, "models").Array()
 						if len(rawModels) > 0 {
 							var models []*registry.ModelInfo
 							seen := make(map[string]bool)
@@ -657,9 +689,9 @@ func (h *Handler) fetchOpenAICompatUpstreamModels(ctx context.Context, auth *cor
 		return nil, errRead
 	}
 
-	rawModels := gjson.GetBytes(data, "data").Array()
+	rawModels := ojson.GetBytes(data, "data").Array()
 	if len(rawModels) == 0 {
-		rawModels = gjson.GetBytes(data, "models").Array()
+		rawModels = ojson.GetBytes(data, "models").Array()
 	}
 
 	var models []*registry.ModelInfo
@@ -694,7 +726,7 @@ func (h *Handler) fetchXAIUpstreamModels(ctx context.Context, auth *coreauth.Aut
 				if resp.StatusCode == http.StatusOK {
 					data, errRead := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 					if errRead == nil {
-						rawModels := gjson.GetBytes(data, "data").Array()
+						rawModels := ojson.GetBytes(data, "data").Array()
 						if len(rawModels) > 0 {
 							var models []*registry.ModelInfo
 							seen := make(map[string]bool)
@@ -730,7 +762,7 @@ func (h *Handler) fetchKimiUpstreamModels(ctx context.Context, auth *coreauth.Au
 				if resp.StatusCode == http.StatusOK {
 					data, errRead := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 					if errRead == nil {
-						rawModels := gjson.GetBytes(data, "data").Array()
+						rawModels := ojson.GetBytes(data, "data").Array()
 						if len(rawModels) > 0 {
 							var models []*registry.ModelInfo
 							seen := make(map[string]bool)

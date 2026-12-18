@@ -286,7 +286,7 @@ function inferProtocol(
   if (credentialsList && credentialsList.length > 0) {
     for (const file of credentialsList) {
       const filePrefix = typeof file.prefix === "string" ? file.prefix.trim() : "";
-      const rawModels = Array.isArray(file.models) ? file.models : [];
+      const rawModels: unknown[] = Array.isArray(file.models) ? file.models : [];
       const names: string[] = [];
 
       for (const m of rawModels) {
@@ -295,10 +295,12 @@ function inferProtocol(
           if (filePrefix) names.push(`${filePrefix}/${m.trim()}`);
         } else if (m && typeof m === "object") {
           const rec = m as Record<string, unknown>;
-          const val = String(rec.id || rec.name || "").trim();
-          if (val) {
-            names.push(val);
-            if (filePrefix) names.push(`${filePrefix}/${val}`);
+          for (const candidate of [rec.id, rec.name, rec.alias]) {
+            const val = typeof candidate === "string" ? candidate.trim() : "";
+            if (val) {
+              names.push(val);
+              if (filePrefix) names.push(`${filePrefix}/${val}`);
+            }
           }
         }
       }

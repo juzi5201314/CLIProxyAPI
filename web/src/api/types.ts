@@ -226,6 +226,16 @@ export interface ServerInfo {
   request_db: { enabled: boolean };
 }
 
+/** Custom model definition stored on an OAuth/file-backed credential. */
+export interface CredentialModelEntry {
+  name: string;
+  alias?: string;
+  "display-name"?: string;
+  fork?: boolean;
+  "force-mapping"?: boolean;
+  openapi?: boolean;
+}
+
 /** Credential entry from GET /credentials (auth-files). */
 export interface AuthFileEntry {
   id: string;
@@ -279,7 +289,10 @@ export interface AuthFileEntry {
   disable_codex_cloaking?: boolean;
   fingerprint_profile?: string;
   headers?: Record<string, string>;
+  models?: CredentialModelEntry[];
   excluded_models?: string[];
+  openapi?: boolean;
+  openapi_location?: string;
   request_scoped_errors?: unknown[];
   use_siwc?: boolean;
   siwc_bound?: boolean;

@@ -732,7 +732,8 @@ func (s *Service) tryRegisterPluginModelsForAuthWithConfigFenced(ctx context.Con
 	if ctx != nil && ctx.Err() != nil {
 		return true, true
 	}
-	models := applyExcludedModels(result.Models, activeExcluded)
+	models := appendOAuthCustomModelsForAuth(cfg, providerKey, activeAuthKind, activeAuth, result.Models)
+	models = applyExcludedModels(models, activeExcluded)
 	models = applyOAuthModelAliasForAuth(cfg, providerKey, activeAuthKind, activeAuth.Attributes, models)
 	publicationFence := fence
 	if pluginAuthCommitted {

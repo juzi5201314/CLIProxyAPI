@@ -368,8 +368,12 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 	// 1. Get models from registry
 	reg := registry.GetGlobalRegistry()
 	var models []*registry.ModelInfo
+	fromRegistry := false
 	if reg != nil {
 		models = reg.GetModelsForClient(authID)
+		if len(models) > 0 {
+			fromRegistry = true
+		}
 	}
 
 	// 2. Fallback to handler in-memory cached models
@@ -390,6 +394,10 @@ func (h *Handler) GetAuthFileModels(c *gin.Context) {
 	// 4. Fallback to channel static models
 	if len(models) == 0 && targetAuth != nil && targetAuth.Provider != "" {
 		models = registry.GetStaticModelDefinitionsByChannel(targetAuth.Provider)
+	}
+
+	if !fromRegistry && targetAuth != nil {
+		models = coreauth.ApplyOAuthCredentialModelPipeline(h.configSnapshot(), targetAuth, models)
 	}
 
 	result := make([]gin.H, 0, len(models))
@@ -923,6 +931,17 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if excluded := authExcludedModelsValue(auth); len(excluded) > 0 {
 			entry["excluded_models"] = excluded
 		}
+		if customModels := coreauth.CredentialModelsForAuth(auth); len(customModels) > 0 {
+			entry["models"] = customModels
+		}
+		if strings.EqualFold(strings.TrimSpace(auth.Provider), "vertex") {
+			if openAPI, ok := auth.VertexOpenAPIOverride(); ok {
+				entry["openapi"] = openAPI
+			}
+			if openAPILocation := auth.VertexOpenAPILocationOverride(); openAPILocation != "" {
+				entry["openapi_location"] = openAPILocation
+			}
+		}
 		if scopedErrors := authRequestScopedErrorsValue(auth); len(scopedErrors) > 0 {
 			entry["request_scoped_errors"] = scopedErrors
 		}
@@ -1044,6 +1063,17 @@ func populateV8AuthFileFieldsFromJSON(fileData gin.H, data []byte) {
 	}
 	if excluded := authExcludedModelsValue(auth); len(excluded) > 0 {
 		fileData["excluded_models"] = excluded
+	}
+	if customModels := coreauth.ExtractCredentialModelsFromMetadata(metadata); len(customModels) > 0 {
+		fileData["models"] = customModels
+	}
+	if rawType, _ := metadata["type"].(string); strings.EqualFold(strings.TrimSpace(rawType), "vertex") {
+		if openAPI, ok := auth.VertexOpenAPIOverride(); ok {
+			fileData["openapi"] = openAPI
+		}
+		if openAPILocation := auth.VertexOpenAPILocationOverride(); openAPILocation != "" {
+			fileData["openapi_location"] = openAPILocation
+		}
 	}
 	if scopedErrors := authRequestScopedErrorsValue(auth); len(scopedErrors) > 0 {
 		fileData["request_scoped_errors"] = scopedErrors
