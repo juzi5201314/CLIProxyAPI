@@ -93,7 +93,7 @@ func TestPayloadFinalizerMultipartPreservesFiles(t *testing.T) {
 	cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "original"}}, Params: map[string]any{"model": "configured"}}}}}
 	req := cliproxyexecutor.Request{Model: "original", Payload: buffer.Bytes()}
 	opts := cliproxyexecutor.Options{Headers: http.Header{"Content-Type": {writer.FormDataContentType()}}}
-	body, contentType, errFinalize := ApplyMediaPayloadConfig(cfg, "openai", "original", "openai", req.Payload, writer.FormDataContentType(), req, opts)
+	body, contentType, errFinalize := ApplyMediaPayloadConfig(cfg, "openai", "original", "openai", req.Payload, writer.FormDataContentType(), req, opts, nil)
 	if errFinalize != nil {
 		t.Fatal(errFinalize)
 	}

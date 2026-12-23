@@ -44,6 +44,7 @@ export interface PayloadStringRowDraft {
 export interface PayloadModelRuleDraft {
   id: string;
   name: string;
+  provider: string;
   protocol: string;
   fromProtocol: string;
   headers: PayloadHeaderRowDraft[];
@@ -78,13 +79,22 @@ export interface PayloadReplaceRuleDraft {
   replacements: PayloadReplacementDraft[];
 }
 
+export type PayloadModelValidationCode =
+  | "models_empty"
+  | "model_name_empty"
+  | "match_invalid_number"
+  | "match_invalid_json";
+
+export interface PayloadModelValidationIssue {
+  code: PayloadModelValidationCode;
+  itemIndex?: number;
+  field?: "match" | "not-match";
+}
+
 export interface PayloadReplaceValidationIssue {
   ruleIndex: number;
   code:
-    | "models_empty"
-    | "model_name_empty"
-    | "match_invalid_number"
-    | "match_invalid_json"
+    | PayloadModelValidationCode
     | "target_paths_empty"
     | "target_path_blank"
     | "target_conflict_paths_role"
@@ -115,6 +125,7 @@ export function createEmptyModelRule(name = "*"): PayloadModelRuleDraft {
   return {
     id: createDraftId("model"),
     name,
+    provider: "",
     protocol: "",
     fromProtocol: "",
     headers: [],
@@ -226,7 +237,7 @@ function parseStringRowsFromWire(raw: unknown): PayloadStringRowDraft[] {
   }));
 }
 
-function parseModelRuleFromWire(raw: unknown): PayloadModelRuleDraft {
+export function parseModelRuleFromWire(raw: unknown): PayloadModelRuleDraft {
   const obj = isPlainObject(raw) ? raw : {};
   const headersRaw = isPlainObject(obj.headers) ? obj.headers : {};
   const headers: PayloadHeaderRowDraft[] = Object.entries(headersRaw).map(([key, val]) => ({
@@ -237,6 +248,7 @@ function parseModelRuleFromWire(raw: unknown): PayloadModelRuleDraft {
   return {
     id: createDraftId("model"),
     name: typeof obj.name === "string" ? obj.name : "",
+    provider: typeof obj.provider === "string" ? obj.provider : "",
     protocol: typeof obj.protocol === "string" ? obj.protocol : "",
     fromProtocol: typeof obj["from-protocol"] === "string" ? obj["from-protocol"] : "",
     headers,
@@ -245,6 +257,11 @@ function parseModelRuleFromWire(raw: unknown): PayloadModelRuleDraft {
     exist: parseStringRowsFromWire(obj.exist),
     notExist: parseStringRowsFromWire(obj["not-exist"]),
   };
+}
+
+export function parseModelRulesFromWire(raw: unknown): PayloadModelRuleDraft[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(parseModelRuleFromWire);
 }
 
 function parseTargetFromWire(raw: unknown): PayloadReplaceTargetDraft {
@@ -326,7 +343,7 @@ export function parsePayloadReplaceRules(raw: unknown): PayloadReplaceRuleDraft[
   if (!Array.isArray(raw)) return [];
   return raw.map((item) => {
     const obj = isPlainObject(item) ? item : {};
-    const models = Array.isArray(obj.models) ? obj.models.map(parseModelRuleFromWire) : [];
+    const models = parseModelRulesFromWire(obj.models);
     const replacements = Array.isArray(obj.replacements) ? obj.replacements.map(parseReplacementFromWire) : [];
     return {
       id: createDraftId("rule"),
@@ -372,7 +389,7 @@ export function parsePositionsText(text: string): {
   return { values, validNumbers, hasInvalid };
 }
 
-function serializeMatchRowValue(row: PayloadMatchRowDraft): { ok: boolean; value: unknown } {
+export function serializeMatchRowValue(row: PayloadMatchRowDraft): { ok: boolean; value: unknown } {
   switch (row.kind) {
     case "string":
       return { ok: true, value: row.text };
@@ -410,10 +427,12 @@ function serializeMatchRowsToWire(rows: PayloadMatchRowDraft[]): Record<string, 
   return out.length > 0 ? out : undefined;
 }
 
-function serializeModelRuleToWire(model: PayloadModelRuleDraft): ConfigDoc {
+export function serializeModelRuleToWire(model: PayloadModelRuleDraft): ConfigDoc {
   const out: ConfigDoc = {
     name: model.name.trim(),
   };
+  const provider = model.provider.trim();
+  if (provider) out.provider = provider;
   const protocol = model.protocol.trim();
   if (protocol) out.protocol = protocol;
   const fromProtocol = model.fromProtocol.trim();
@@ -439,6 +458,10 @@ function serializeModelRuleToWire(model: PayloadModelRuleDraft): ConfigDoc {
   if (notExist.length > 0) out["not-exist"] = notExist;
 
   return out;
+}
+
+export function serializeModelRulesToWire(models: PayloadModelRuleDraft[]): ConfigDoc[] {
+  return models.map(serializeModelRuleToWire);
 }
 
 function serializeTargetToWire(target: PayloadReplaceTargetDraft): ConfigDoc {
@@ -492,35 +515,42 @@ export function countModelAdvancedConditions(model: PayloadModelRuleDraft): numb
   );
 }
 
+export function validateModelRuleDrafts(models: PayloadModelRuleDraft[]): PayloadModelValidationIssue[] {
+  const issues: PayloadModelValidationIssue[] = [];
+  if (models.length === 0) {
+    issues.push({ code: "models_empty" });
+    return issues;
+  }
+  models.forEach((model, modelIndex) => {
+    if (model.name.trim() === "") {
+      issues.push({ code: "model_name_empty", itemIndex: modelIndex });
+    }
+    const checkMatchRows = (rows: PayloadMatchRowDraft[], field: "match" | "not-match") => {
+      rows.forEach((row, rowIndex) => {
+        if (row.path.trim() === "") return;
+        const res = serializeMatchRowValue(row);
+        if (!res.ok) {
+          issues.push({
+            code: row.kind === "number" ? "match_invalid_number" : "match_invalid_json",
+            itemIndex: rowIndex,
+            field,
+          });
+        }
+      });
+    };
+    checkMatchRows(model.match, "match");
+    checkMatchRows(model.notMatch, "not-match");
+  });
+  return issues;
+}
+
 /** Validate editor drafts (catches both wire-level violations and unparseable draft inputs). */
 export function validatePayloadReplaceDrafts(rules: PayloadReplaceRuleDraft[]): PayloadReplaceValidationIssue[] {
   const issues: PayloadReplaceValidationIssue[] = [];
 
   rules.forEach((rule, ruleIndex) => {
-    if (rule.models.length === 0) {
-      issues.push({ ruleIndex, code: "models_empty" });
-    } else {
-      rule.models.forEach((model, modelIndex) => {
-        if (model.name.trim() === "") {
-          issues.push({ ruleIndex, code: "model_name_empty", itemIndex: modelIndex });
-        }
-        const checkMatchRows = (rows: PayloadMatchRowDraft[], field: "match" | "not-match") => {
-          rows.forEach((row, rowIndex) => {
-            if (row.path.trim() === "") return;
-            const res = serializeMatchRowValue(row);
-            if (!res.ok) {
-              issues.push({
-                ruleIndex,
-                code: row.kind === "number" ? "match_invalid_number" : "match_invalid_json",
-                itemIndex: rowIndex,
-                field,
-              });
-            }
-          });
-        };
-        checkMatchRows(rule.models[modelIndex]?.match ?? [], "match");
-        checkMatchRows(rule.models[modelIndex]?.notMatch ?? [], "not-match");
-      });
+    for (const issue of validateModelRuleDrafts(rule.models)) {
+      issues.push({ ruleIndex, code: issue.code, itemIndex: issue.itemIndex, field: issue.field });
     }
 
     if (rule.target.mode === "paths") {

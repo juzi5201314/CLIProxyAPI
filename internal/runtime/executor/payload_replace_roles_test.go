@@ -21,7 +21,7 @@ func TestPayloadReplaceGeminiFinalRoles(t *testing.T) {
 				}}}}
 				executor := NewAIStudioExecutor(cfg, "aistudio", nil)
 				req := cliproxyexecutor.Request{Model: "gemini-3.1-pro-preview", Payload: []byte(`{"instructions":"hero root","input":[{"role":"system","content":"hero system"},{"role":"developer","content":"hero developer"},{"role":"user","content":"hero question"},{"role":"assistant","content":[{"type":"output_text","text":"hero answer"}]},{"role":"user","content":"hero followup"}]}`)}
-				body, _, errTranslate := executor.translateRequest(context.Background(), req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, stream)
+				body, _, errTranslate := executor.translateRequest(context.Background(), nil, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}, stream)
 				if errTranslate != nil {
 					t.Fatal(errTranslate)
 				}

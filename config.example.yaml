@@ -305,6 +305,7 @@ requests:
   #   default: # Default rules only set parameters when they are missing in the payload.
   #     - models:
   #         - name: "gemini-2.5-pro" # Supports wildcards (e.g., "gemini-*")
+  #           provider: "gemini-main" # optional: exact provider entry name (api-keys / openai-compatibility name, case-insensitive); rules are skipped silently when the entry is deleted or missing
   #           protocol: "gemini" # restricts the rule to a specific protocol, options: openai, gemini, claude, codex, antigravity, meta
   #           from-protocol: "responses" # restricts the rule to the source protocol, options: openai, responses, gemini, claude
   #           headers: # all configured request headers must match; values support "*" wildcards
@@ -333,6 +334,7 @@ requests:
   #   override: # Override rules always set parameters, overwriting any existing values.
   #     - models:
   #         - name: "gpt-5.4-fast"
+  #           provider: "codex-main" # optional provider entry name; leave empty to match all providers
   #           protocol: "codex"
   #         - name: "gpt-5.5-fast"
   #           protocol: "codex"

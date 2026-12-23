@@ -14,12 +14,13 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 // ApplyMediaPayloadConfig exposes multipart fields as JSON business values. File
 // parts use {filename, content_type, data} with base64 data; framing stays opaque.
-func ApplyMediaPayloadConfig(cfg *config.Config, executor, model, protocol string, body []byte, contentType string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, string, error) {
+func ApplyMediaPayloadConfig(cfg *config.Config, executor, model, protocol string, body []byte, contentType string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, auth *cliproxyauth.Auth) ([]byte, string, error) {
 	view, multipartBody, errDecode := mediaPayloadJSON(body, contentType)
 	if errDecode != nil {
 		return nil, "", errDecode
@@ -33,7 +34,7 @@ func ApplyMediaPayloadConfig(cfg *config.Config, executor, model, protocol strin
 		return nil, "", errOriginal
 	}
 	doc := ojson.NewDoc(view)
-	NewPayloadFinalizer(cfg, executor, model, protocol, "", originalView, req, opts).FinalizeDoc(doc)
+	NewPayloadFinalizer(cfg, executor, model, protocol, "", originalView, req, opts, auth).FinalizeDoc(doc)
 	out := doc.Bytes()
 	if !multipartBody || bytes.Equal(out, view) {
 		return outOrBody(out, body, multipartBody), contentType, nil

@@ -152,7 +152,7 @@ func TestPayloadReplaceGeminiMergedUsers(t *testing.T) {
 		executor := NewAIStudioExecutor(cfg, "aistudio", nil)
 		req := cliproxyexecutor.Request{Model: "gemini-3.1-pro-preview", Payload: []byte(`{"messages":[{"role":"user","content":"hero"},{"role":"user","content":"hero"}]}`)}
 		for _, stream := range []bool{false, true} {
-			body, _, errTranslate := executor.translateRequest(context.Background(), req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, stream)
+			body, _, errTranslate := executor.translateRequest(context.Background(), nil, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, stream)
 			if errTranslate != nil {
 				t.Fatal(errTranslate)
 			}

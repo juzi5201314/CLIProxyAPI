@@ -10,7 +10,6 @@ import {
   Copy,
   Plus,
   Replace,
-  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -26,16 +25,11 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
+import { PayloadModelsEditor } from "@/components/config/payload-model-rules-editor";
 import {
-  PAYLOAD_FROM_PROTOCOLS,
-  PAYLOAD_PROTOCOLS,
   PAYLOAD_REPLACE_ROLES,
   cloneReplaceRuleDraft,
-  countModelAdvancedConditions,
   createDefaultReplaceRule,
-  createEmptyHeaderRow,
-  createEmptyMatchRow,
-  createEmptyModelRule,
   createEmptyReplacement,
   createEmptyStringRow,
   parsePayloadReplaceRules,
@@ -43,18 +37,11 @@ import {
   serializePayloadReplaceRules,
   validatePayloadReplaceDrafts,
   type ConfigDoc,
-  type MatchValueKind,
-  type PayloadHeaderRowDraft,
-  type PayloadMatchRowDraft,
-  type PayloadModelRuleDraft,
   type PayloadReplaceRuleDraft,
   type PayloadReplaceTargetDraft,
   type PayloadReplaceValidationIssue,
   type PayloadReplacementDraft,
-  type PayloadStringRowDraft,
 } from "@/components/config/payload-replace-model";
-
-const ANY_SENTINEL = "__any__";
 
 export function formatPayloadReplaceIssue(t: TFunction, issue: PayloadReplaceValidationIssue): string {
   const detail = t(`config.payloadReplace.errors.${issue.code}`, {
@@ -278,10 +265,12 @@ function PayloadReplaceRuleCard({
   const modelSummary = useMemo(() => {
     const first = rule.models[0];
     if (!first || !first.name.trim()) return t("config.payloadReplace.summaryNoModel");
+    const provider = first.provider.trim();
     const protoParts = [first.protocol.trim(), first.fromProtocol.trim() ? `← ${first.fromProtocol.trim()}` : ""].filter(
       Boolean,
     );
-    const base = protoParts.length > 0 ? `${first.name.trim()} (${protoParts.join(" ")})` : first.name.trim();
+    const head = provider ? `${first.name.trim()} @ ${provider}` : first.name.trim();
+    const base = protoParts.length > 0 ? `${head} (${protoParts.join(" ")})` : head;
     return rule.models.length > 1 ? `${base} +${rule.models.length - 1}` : base;
   }, [rule.models, t]);
 
@@ -404,8 +393,9 @@ function PayloadReplaceRuleCard({
           ) : null}
 
           {/* 1. Models */}
-          <ModelsSection
+          <PayloadModelsEditor
             models={rule.models}
+            tPrefix="config.payloadReplace"
             onChange={(models) => onChange({ ...rule, models })}
           />
 
@@ -424,463 +414,6 @@ function PayloadReplaceRuleCard({
               onChange={(replacements) => onChange({ ...rule, replacements })}
             />
           </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------- Models Section
-
-function ModelsSection({
-  models,
-  onChange,
-}: {
-  models: PayloadModelRuleDraft[];
-  onChange: (next: PayloadModelRuleDraft[]) => void;
-}) {
-  const { t } = useTranslation();
-
-  return (
-    <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <Label className="text-xs font-medium">{t("config.payloadReplace.modelsTitle")}</Label>
-          <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
-            {t("config.payloadReplace.modelsHint")}
-          </p>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-7 shrink-0 gap-1 rounded-lg text-xs"
-          onClick={() => onChange([...models, createEmptyModelRule("*")])}
-        >
-          <Plus className="size-3.5" />
-          <span>{t("config.payloadReplace.addModel")}</span>
-        </Button>
-      </div>
-
-      {models.length === 0 ? (
-        <p className="rounded-lg border border-dashed border-rose-200 px-3 py-2.5 text-[11px] text-rose-500 dark:border-rose-900">
-          {t("config.payloadReplace.emptyModels")}
-        </p>
-      ) : (
-        <div className="space-y-2">
-          {models.map((model, idx) => (
-            <ModelRuleRow
-              key={model.id}
-              model={model}
-              onChange={(nextModel) => onChange(models.map((m, i) => (i === idx ? nextModel : m)))}
-              onDelete={() => onChange(models.filter((_, i) => i !== idx))}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function ModelRuleRow({
-  model,
-  onChange,
-  onDelete,
-}: {
-  model: PayloadModelRuleDraft;
-  onChange: (next: PayloadModelRuleDraft) => void;
-  onDelete: () => void;
-}) {
-  const { t } = useTranslation();
-  const condCount = countModelAdvancedConditions(model);
-  const [showAdvanced, setShowAdvanced] = useState(() => condCount > 0);
-
-  const protocolOptions = useMemo(() => {
-    const list: string[] = [...PAYLOAD_PROTOCOLS];
-    const current = model.protocol.trim();
-    if (current && !list.includes(current)) list.push(current);
-    return list;
-  }, [model.protocol]);
-
-  const fromProtocolOptions = useMemo(() => {
-    const list: string[] = [...PAYLOAD_FROM_PROTOCOLS];
-    const current = model.fromProtocol.trim();
-    if (current && !list.includes(current)) list.push(current);
-    return list;
-  }, [model.fromProtocol]);
-
-  return (
-    <div className="rounded-xl border border-slate-200/70 bg-white/80 p-3 dark:border-slate-800 dark:bg-slate-950/50">
-      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_11rem_10rem_auto] sm:items-end">
-        <div className="space-y-1">
-          <Label className="text-[11px] text-slate-500">{t("config.payloadReplace.modelNameLabel")}</Label>
-          <Input
-            className={cn(
-              "h-8 rounded-lg font-mono text-xs",
-              model.name.trim() === "" && "border-rose-400 focus-visible:ring-rose-500/20",
-            )}
-            value={model.name}
-            placeholder={t("config.payloadReplace.modelNamePlaceholder")}
-            onChange={(e) => onChange({ ...model, name: e.target.value })}
-          />
-        </div>
-
-        <div className="space-y-1">
-          <Label className="text-[11px] text-slate-500">{t("config.payloadReplace.protocolLabel")}</Label>
-          <Select
-            value={model.protocol.trim() || ANY_SENTINEL}
-            onValueChange={(val) => onChange({ ...model, protocol: val === ANY_SENTINEL ? "" : val })}
-          >
-            <SelectTrigger className="h-8 rounded-lg font-mono text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="rounded-xl">
-              <SelectItem value={ANY_SENTINEL}>{t("config.payloadReplace.anyProtocol")}</SelectItem>
-              {protocolOptions.map((p) => (
-                <SelectItem key={p} value={p} className="font-mono text-xs">
-                  {p}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-
-        <div className="space-y-1">
-          <Label className="text-[11px] text-slate-500">{t("config.payloadReplace.fromProtocolLabel")}</Label>
-          <Select
-            value={model.fromProtocol.trim() || ANY_SENTINEL}
-            onValueChange={(val) => onChange({ ...model, fromProtocol: val === ANY_SENTINEL ? "" : val })}
-          >
-            <SelectTrigger className="h-8 rounded-lg font-mono text-xs">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent className="rounded-xl">
-              <SelectItem value={ANY_SENTINEL}>{t("config.payloadReplace.anyFromProtocol")}</SelectItem>
-              {fromProtocolOptions.map((p) => (
-                <SelectItem key={p} value={p} className="font-mono text-xs">
-                  {p}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-
-        <div className="flex items-center justify-end gap-1">
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-8 rounded-lg text-rose-500 hover:text-rose-600"
-            title={t("common.delete")}
-            onClick={onDelete}
-          >
-            <Trash2 className="size-3.5" />
-          </Button>
-        </div>
-      </div>
-
-      {/* Collapsible Advanced Conditions */}
-      <div className="mt-2.5 border-t border-slate-100 pt-2 dark:border-slate-800/80">
-        <button
-          type="button"
-          onClick={() => setShowAdvanced((v) => !v)}
-          aria-expanded={showAdvanced}
-          className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-        >
-          <SlidersHorizontal className="size-3" />
-          <span>{t("config.payloadReplace.advancedConditions")}</span>
-          {condCount > 0 ? (
-            <Badge variant="secondary" className="h-4 px-1.5 font-mono text-[10px]">
-              {t("config.payloadReplace.advancedConditionsCount", { count: condCount })}
-            </Badge>
-          ) : null}
-          <ChevronRight
-            className={cn("size-3 transition-transform duration-150", showAdvanced && "rotate-90")}
-          />
-        </button>
-
-        {showAdvanced ? (
-          <div className="mt-3 space-y-3.5 rounded-lg bg-slate-50/70 p-3 dark:bg-slate-900/50">
-            <HeaderRowsEditor
-              rows={model.headers}
-              onChange={(headers) => onChange({ ...model, headers })}
-            />
-            <MatchRowsEditor
-              label={t("config.payloadReplace.matchLabel")}
-              hint={t("config.payloadReplace.matchHint")}
-              rows={model.match}
-              onChange={(match) => onChange({ ...model, match })}
-            />
-            <MatchRowsEditor
-              label={t("config.payloadReplace.notMatchLabel")}
-              hint={t("config.payloadReplace.notMatchHint")}
-              rows={model.notMatch}
-              onChange={(notMatch) => onChange({ ...model, notMatch })}
-            />
-            <PathListEditor
-              label={t("config.payloadReplace.existLabel")}
-              addLabel={t("config.payloadReplace.addPathCondition")}
-              placeholder={t("config.payloadReplace.existPathPlaceholder")}
-              rows={model.exist}
-              onChange={(exist) => onChange({ ...model, exist })}
-            />
-            <PathListEditor
-              label={t("config.payloadReplace.notExistLabel")}
-              addLabel={t("config.payloadReplace.addPathCondition")}
-              placeholder={t("config.payloadReplace.notExistPathPlaceholder")}
-              rows={model.notExist}
-              onChange={(notExist) => onChange({ ...model, notExist })}
-            />
-          </div>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function HeaderRowsEditor({
-  rows,
-  onChange,
-}: {
-  rows: PayloadHeaderRowDraft[];
-  onChange: (next: PayloadHeaderRowDraft[]) => void;
-}) {
-  const { t } = useTranslation();
-
-  return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">
-            {t("config.payloadReplace.headersLabel")}
-          </p>
-          <p className="text-[10px] text-slate-400">{t("config.payloadReplace.headersHint")}</p>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-6.5 gap-1 rounded-md px-2 text-[11px]"
-          onClick={() => onChange([...rows, createEmptyHeaderRow()])}
-        >
-          <Plus className="size-3" />
-          {t("config.payloadReplace.addHeader")}
-        </Button>
-      </div>
-      {rows.length > 0 ? (
-        <div className="space-y-1.5">
-          {rows.map((row, idx) => (
-            <div key={row.id} className="flex items-center gap-1.5">
-              <Input
-                className="h-7.5 flex-1 rounded-lg font-mono text-xs"
-                value={row.key}
-                placeholder={t("config.payloadReplace.headerKeyPlaceholder")}
-                onChange={(e) =>
-                  onChange(rows.map((item, i) => (i === idx ? { ...item, key: e.target.value } : item)))
-                }
-              />
-              <Input
-                className="h-7.5 flex-1 rounded-lg font-mono text-xs"
-                value={row.value}
-                placeholder={t("config.payloadReplace.headerValuePlaceholder")}
-                onChange={(e) =>
-                  onChange(rows.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)))
-                }
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="size-7 shrink-0 rounded-lg text-rose-500 hover:text-rose-600"
-                title={t("common.delete")}
-                onClick={() => onChange(rows.filter((_, i) => i !== idx))}
-              >
-                <Trash2 className="size-3" />
-              </Button>
-            </div>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function MatchRowsEditor({
-  label,
-  hint,
-  rows,
-  onChange,
-}: {
-  label: string;
-  hint: string;
-  rows: PayloadMatchRowDraft[];
-  onChange: (next: PayloadMatchRowDraft[]) => void;
-}) {
-  const { t } = useTranslation();
-
-  const updateRow = (idx: number, patch: Partial<PayloadMatchRowDraft>) => {
-    onChange(rows.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
-  };
-
-  return (
-    <div className="space-y-1.5 border-t border-slate-200/60 pt-2.5 dark:border-slate-800/80">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">{label}</p>
-          <p className="text-[10px] text-slate-400">{hint}</p>
-        </div>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-6.5 gap-1 rounded-md px-2 text-[11px]"
-          onClick={() => onChange([...rows, createEmptyMatchRow()])}
-        >
-          <Plus className="size-3" />
-          {t("config.payloadReplace.addCondition")}
-        </Button>
-      </div>
-      {rows.length > 0 ? (
-        <div className="space-y-1.5">
-          {rows.map((row, idx) => (
-            <div key={row.id} className="grid grid-cols-1 gap-1.5 sm:grid-cols-[1fr_6.5rem_1fr_auto] sm:items-center">
-              <Input
-                className="h-7.5 rounded-lg font-mono text-xs"
-                value={row.path}
-                placeholder={t("config.payloadReplace.jsonPathPlaceholder")}
-                onChange={(e) => updateRow(idx, { path: e.target.value })}
-              />
-              <Select
-                value={row.kind}
-                onValueChange={(val) => {
-                  const kind = val as MatchValueKind;
-                  const text =
-                    kind === "boolean"
-                      ? row.text === "false"
-                        ? "false"
-                        : "true"
-                      : kind === "null"
-                        ? ""
-                        : row.text;
-                  updateRow(idx, { kind, text });
-                }}
-              >
-                <SelectTrigger className="h-7.5 rounded-lg text-[11px]">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent className="rounded-xl">
-                  <SelectItem value="string">{t("config.payloadReplace.valueKindString")}</SelectItem>
-                  <SelectItem value="number">{t("config.payloadReplace.valueKindNumber")}</SelectItem>
-                  <SelectItem value="boolean">{t("config.payloadReplace.valueKindBoolean")}</SelectItem>
-                  <SelectItem value="null">{t("config.payloadReplace.valueKindNull")}</SelectItem>
-                  <SelectItem value="json">{t("config.payloadReplace.valueKindJson")}</SelectItem>
-                </SelectContent>
-              </Select>
-              {row.kind === "boolean" ? (
-                <Select
-                  value={row.text === "false" ? "false" : "true"}
-                  onValueChange={(val) => updateRow(idx, { text: val })}
-                >
-                  <SelectTrigger className="h-7.5 rounded-lg font-mono text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent className="rounded-xl">
-                    <SelectItem value="true" className="font-mono text-xs">
-                      true
-                    </SelectItem>
-                    <SelectItem value="false" className="font-mono text-xs">
-                      false
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              ) : row.kind === "null" ? (
-                <Input className="h-7.5 rounded-lg font-mono text-xs text-slate-400" value="null" disabled />
-              ) : (
-                <Input
-                  className="h-7.5 rounded-lg font-mono text-xs"
-                  value={row.text}
-                  placeholder={
-                    row.kind === "number"
-                      ? t("config.payloadReplace.valuePlaceholderNumber")
-                      : row.kind === "json"
-                        ? t("config.payloadReplace.valuePlaceholderJson")
-                        : t("config.payloadReplace.valuePlaceholderString")
-                  }
-                  onChange={(e) => updateRow(idx, { text: e.target.value })}
-                />
-              )}
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="size-7 shrink-0 rounded-lg text-rose-500 hover:text-rose-600"
-                title={t("common.delete")}
-                onClick={() => onChange(rows.filter((_, i) => i !== idx))}
-              >
-                <Trash2 className="size-3" />
-              </Button>
-            </div>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function PathListEditor({
-  label,
-  addLabel,
-  placeholder,
-  rows,
-  onChange,
-}: {
-  label: string;
-  addLabel: string;
-  placeholder: string;
-  rows: PayloadStringRowDraft[];
-  onChange: (next: PayloadStringRowDraft[]) => void;
-}) {
-  const { t } = useTranslation();
-
-  return (
-    <div className="space-y-1.5 border-t border-slate-200/60 pt-2.5 dark:border-slate-800/80">
-      <div className="flex items-center justify-between gap-2">
-        <p className="text-[11px] font-medium text-slate-700 dark:text-slate-300">{label}</p>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="h-6.5 gap-1 rounded-md px-2 text-[11px]"
-          onClick={() => onChange([...rows, createEmptyStringRow("")])}
-        >
-          <Plus className="size-3" />
-          {addLabel}
-        </Button>
-      </div>
-      {rows.length > 0 ? (
-        <div className="space-y-1.5">
-          {rows.map((row, idx) => (
-            <div key={row.id} className="flex items-center gap-1.5">
-              <Input
-                className="h-7.5 flex-1 rounded-lg font-mono text-xs"
-                value={row.value}
-                placeholder={placeholder}
-                onChange={(e) =>
-                  onChange(rows.map((item, i) => (i === idx ? { ...item, value: e.target.value } : item)))
-                }
-              />
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon"
-                className="size-7 shrink-0 rounded-lg text-rose-500 hover:text-rose-600"
-                title={t("common.delete")}
-                onClick={() => onChange(rows.filter((_, i) => i !== idx))}
-              >
-                <Trash2 className="size-3" />
-              </Button>
-            </div>
-          ))}
         </div>
       ) : null}
     </div>

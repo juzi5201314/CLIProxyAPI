@@ -723,6 +723,9 @@ type PayloadRule struct {
 type PayloadModelRule struct {
 	// Name is the model name or wildcard pattern (e.g., "gpt-*", "*-5", "gemini-*-pro").
 	Name string `yaml:"name" json:"name"`
+	// Provider restricts the rule to a configured provider entry name
+	// (api-keys or openai-compatibility entry name). Missing or unnamed entries are skipped.
+	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
 	// Protocol restricts the rule to a specific translator format (e.g., "gemini", "responses").
 	Protocol string `yaml:"protocol" json:"protocol"`
 	// Headers restricts the rule to requests whose headers match all configured wildcard patterns.

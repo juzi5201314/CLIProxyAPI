@@ -136,7 +136,7 @@ func TestPayloadBarrierAIStudio(t *testing.T) {
 	}}
 	executor := NewAIStudioExecutor(cfg, "aistudio", nil)
 	for _, stream := range []bool{false, true} {
-		body, _, errTranslate := executor.translateRequest(context.Background(), cliproxyexecutor.Request{Model: "gemini-3.1-pro-preview", Payload: []byte(`{"contents":[{"role":"model","parts":[{"text":"hi"}]}]}`)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}, stream)
+		body, _, errTranslate := executor.translateRequest(context.Background(), nil, cliproxyexecutor.Request{Model: "gemini-3.1-pro-preview", Payload: []byte(`{"contents":[{"role":"model","parts":[{"text":"hi"}]}]}`)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatGemini}, stream)
 		if errTranslate != nil {
 			t.Fatal(errTranslate)
 		}

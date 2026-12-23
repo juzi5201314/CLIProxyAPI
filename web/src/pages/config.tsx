@@ -22,6 +22,7 @@ import {
   Loader2,
   PanelsTopLeft,
   Plus,
+  Replace,
   RotateCcw,
   Route,
   Server,
@@ -52,13 +53,11 @@ import {
   OAuthForm,
   StringListChipsInput,
   hasRemovedObjectKey,
-  patchNestedDoc,
 } from "@/components/config/config-section-forms";
 import {
-  PayloadReplaceEditor,
-  formatPayloadReplaceIssue,
-} from "@/components/config/payload-replace-editor";
-import { validatePayloadReplaceWire } from "@/components/config/payload-replace-model";
+  PayloadConfigEditor,
+  validatePayloadConfigWire,
+} from "@/components/config/payload-rules-editor";
 import { config } from "@/api/management";
 import { putConfigPath } from "@/api/v8-config";
 import { errMessage } from "@/api/types";
@@ -69,6 +68,7 @@ type Doc = Record<string, unknown>;
 const SECTION_ICONS: Record<string, typeof Settings2> = {
   routing: Route,
   requests: Globe,
+  payload: Replace,
   upstream: Zap,
   client: Cpu,
   server: Server,
@@ -84,6 +84,7 @@ const SECTION_ICONS: Record<string, typeof Settings2> = {
 const SECTION_LABELS: Record<string, string> = {
   routing: "路由与亲和性 (Routing)",
   requests: "网络与代理 (Requests)",
+  payload: "请求体规则 (Payload)",
   upstream: "上游引擎策略 (Upstream)",
   client: "客户端兼容性 (Client)",
   server: "服务器与安全 (Server)",
@@ -120,7 +121,7 @@ const HANDLED_PATHS: Record<string, string[]> = {
     "streaming.keepalive-seconds",
     "streaming.bootstrap-retries",
     "streaming.send-keepalive-before-ft",
-    "payload.replace",
+    "payload",
   ],
   upstream: [
     "codex.websocket-relay.idle-ttl",
@@ -192,6 +193,7 @@ const HANDLED_PATHS: Record<string, string[]> = {
 const ALWAYS_VISIBLE_SECTIONS = new Set([
   "routing",
   "requests",
+  "payload",
   "upstream",
   "client",
   "server",
@@ -471,11 +473,6 @@ export function ConfigPage() {
     setSectionErrors((prev) => (prev[name] === error ? prev : { ...prev, [name]: error }));
   }, []);
 
-  const handleActiveSectionValidationChange = useCallback(
-    (error: string | null) => setSectionError(activeSection, error),
-    [activeSection, setSectionError],
-  );
-
   useEffect(() => {
     const paramTab = searchParams.get("tab");
     if (paramTab === "yaml" || paramTab === "visual") {
@@ -494,7 +491,7 @@ export function ConfigPage() {
 
   const sections = useMemo(() => {
     const rawKeys = Object.keys(doc.data?.config ?? {});
-    const priority = ["routing", "requests", "upstream", "client", "server", "management", "access", "models", "oauth", "multimedia", "observability", "plugins"];
+    const priority = ["routing", "requests", "payload", "upstream", "client", "server", "management", "access", "models", "oauth", "multimedia", "observability", "plugins"];
     const ordered = [
       ...priority.filter((k) => ALWAYS_VISIBLE_SECTIONS.has(k) || rawKeys.includes(k)),
       ...rawKeys.filter((k) => !priority.includes(k) && k !== "config-version"),
@@ -512,22 +509,21 @@ export function ConfigPage() {
 
   const saveSection = useMutation({
     mutationFn: async (name: string) => {
+      const validationError = sectionErrors[name];
+      if (validationError) {
+        toast.error(validationError);
+        return false;
+      }
       const etag = doc.data?.etag ?? "";
       const originalSection = (doc.data?.config ?? {})[name] ?? {};
       const nextSection = drafts[name];
       if (name === "requests" && isDoc(nextSection)) {
-        const origPayload = isDoc(originalSection) && isDoc(originalSection.payload) ? originalSection.payload : undefined;
-        const nextPayload = isDoc(nextSection.payload) ? nextSection.payload : undefined;
-        const payloadReplaceChanged =
-          JSON.stringify(origPayload?.replace ?? null) !== JSON.stringify(nextPayload?.replace ?? null);
-        if (payloadReplaceChanged) {
-          const wireIssues = validatePayloadReplaceWire(nextPayload?.replace);
-          if (wireIssues[0]) {
-            toast.error(formatPayloadReplaceIssue(t, wireIssues[0]));
-            return false;
-          }
-          if (sectionErrors.requests) {
-            toast.error(sectionErrors.requests);
+        const origPayload = isDoc(originalSection) && isDoc(originalSection.payload) ? originalSection.payload : {};
+        const nextPayload = isDoc(nextSection.payload) ? nextSection.payload : {};
+        if (JSON.stringify(origPayload) !== JSON.stringify(nextPayload)) {
+          const wireError = validatePayloadConfigWire(t, nextPayload);
+          if (wireError) {
+            toast.error(wireError);
             return false;
           }
         }
@@ -552,6 +548,12 @@ export function ConfigPage() {
       if (ok) {
         toast.success(t("common.saved"));
         setDrafts((current) => {
+          const next = { ...current };
+          delete next[name];
+          return next;
+        });
+        setSectionErrors((current) => {
+          if (!current[name]) return current;
           const next = { ...current };
           delete next[name];
           return next;
@@ -611,18 +613,58 @@ export function ConfigPage() {
     });
   };
 
+  const configDoc = (doc.data?.config ?? {}) as Doc;
+  const requestsOriginal = isDoc(configDoc.requests) ? configDoc.requests : {};
+  const requestsDraft = drafts.requests;
+  const requestsCurrent = requestsDraft ?? requestsOriginal;
+
+  const isSectionDirty = (sectionName: string): boolean => {
+    if (sectionName === "payload") {
+      const draft = drafts.requests;
+      if (!draft) return false;
+      const origPayload = isDoc(requestsOriginal.payload) ? requestsOriginal.payload : {};
+      const draftPayload = isDoc(draft.payload) ? draft.payload : {};
+      return JSON.stringify(draftPayload) !== JSON.stringify(origPayload);
+    }
+    if (sectionName === "requests") {
+      const draft = drafts.requests;
+      if (!draft) return false;
+      const stripPayload = (section: Doc): Doc => {
+        const copy = { ...section };
+        delete copy.payload;
+        return copy;
+      };
+      return JSON.stringify(stripPayload(draft)) !== JSON.stringify(stripPayload(requestsOriginal));
+    }
+    return dirtySections.includes(sectionName);
+  };
+
+  const dirtySectionCount = sections.filter((name) => isSectionDirty(name)).length;
+  const activeSectionDirty = isSectionDirty(activeSection);
+  const activeSectionSaveTarget = activeSection === "payload" ? "requests" : activeSection;
+
+  const applyPayloadDraft = (nextPayload: Doc) => {
+    const nextRequests: Doc = { ...requestsCurrent };
+    if (Object.keys(nextPayload).length === 0 && !isDoc(requestsOriginal.payload)) {
+      delete nextRequests.payload;
+    } else {
+      nextRequests.payload = nextPayload;
+    }
+    setSectionDraft("requests", nextRequests);
+  };
+
   return (
     <>
       <PageHeader title={t("nav.config")} subtitle={t("config.subtitle")}>
         {tab === "visual" ? (
           <>
-            {dirtySections.length > 0 ? (
+            {dirtySectionCount > 0 ? (
               <>
                 <span className="text-xs text-amber-500 font-medium">
                   <AlertTriangle className="mr-1 inline size-3.5" />
-                  {t("config.dirtyCount", { count: dirtySections.length })}
+                  {t("config.dirtyCount", { count: dirtySectionCount })}
                 </span>
-                <Button variant="outline" size="sm" className="h-8 rounded-xl text-xs" onClick={() => setDrafts({})}>
+                <Button variant="outline" size="sm" className="h-8 rounded-xl text-xs" onClick={() => { setDrafts({}); setSectionErrors({}); }}>
                   <RotateCcw className="size-3.5" />
                   <span>{t("config.discard")}</span>
                 </Button>
@@ -669,11 +711,11 @@ export function ConfigPage() {
               </TabsTrigger>
             </TabsList>
 
-            {tab === "visual" && dirtySections.includes(activeSection) && (
+            {tab === "visual" && activeSectionDirty && (
               <Button
                 size="sm"
                 className="h-8 gap-1.5 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs"
-                onClick={() => saveSection.mutate(activeSection)}
+                onClick={() => saveSection.mutate(activeSectionSaveTarget)}
                 disabled={saveSection.isPending}
               >
                 {saveSection.isPending ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
@@ -690,7 +732,7 @@ export function ConfigPage() {
                 {sections.map((name) => {
                   const Icon = SECTION_ICONS[name] ?? Settings2;
                   const label = SECTION_LABELS[name] ?? name;
-                  const isDirty = dirtySections.includes(name);
+                  const isDirty = isSectionDirty(name);
                   const isSelected = activeSection === name;
                   return (
                     <button
@@ -719,13 +761,25 @@ export function ConfigPage() {
               {/* Right Configuration Form */}
               <div className="card-surface p-5 min-h-[480px]">
                 {activeSection && doc.data ? (
-                  <ConfigSectionEditor
-                    name={activeSection}
-                    original={(doc.data.config[activeSection] ?? {}) as Doc}
-                    draft={drafts[activeSection]}
-                    onChange={(next) => setSectionDraft(activeSection, next)}
-                    onValidationChange={handleActiveSectionValidationChange}
-                  />
+                  activeSection === "payload" ? (
+                    <ConfigSectionEditor
+                      key="payload"
+                      name="payload"
+                      original={isDoc(requestsOriginal.payload) ? requestsOriginal.payload : {}}
+                      draft={requestsDraft && isDoc(requestsDraft.payload) ? requestsDraft.payload : undefined}
+                      onChange={applyPayloadDraft}
+                      onValidationChange={(error) => setSectionError("requests", error)}
+                    />
+                  ) : (
+                    <ConfigSectionEditor
+                      key={activeSection}
+                      name={activeSection}
+                      original={(doc.data.config[activeSection] ?? {}) as Doc}
+                      draft={drafts[activeSection]}
+                      onChange={(next) => setSectionDraft(activeSection, next)}
+                      onValidationChange={(error) => setSectionError(activeSection, error)}
+                    />
+                  )
                 ) : null}
               </div>
             </div>
@@ -796,7 +850,10 @@ function ConfigSectionEditor({
           size="sm"
           className="h-7 text-xs rounded-lg"
           onClick={() => {
-            if (mode === "form") setRawText(JSON.stringify(current, null, 2));
+            if (mode === "form") {
+              setRawText(JSON.stringify(current, null, 2));
+              onValidationChange?.(null);
+            }
             setMode(mode === "form" ? "raw" : "form");
           }}
         >
@@ -834,12 +891,9 @@ function ConfigSectionEditor({
           {name === "routing" ? (
             <RoutingForm current={current} update={update} />
           ) : name === "requests" ? (
-            <RequestsForm
-              current={current}
-              update={update}
-              onReplaceSection={onChange}
-              onValidationChange={onValidationChange}
-            />
+            <RequestsForm current={current} update={update} />
+          ) : name === "payload" ? (
+            <PayloadConfigEditor value={current} onChange={onChange} onValidationChange={onValidationChange} />
           ) : name === "upstream" ? (
             <UpstreamForm current={current} update={update} />
           ) : name === "client" ? (
@@ -1021,30 +1075,15 @@ function RoutingForm({ current, update }: { current: Doc; update: (changes: Part
 function RequestsForm({
   current,
   update,
-  onReplaceSection,
-  onValidationChange,
 }: {
   current: Doc;
   update: (changes: Partial<Doc>) => void;
-  onReplaceSection: (next: Doc) => void;
-  onValidationChange?: (error: string | null) => void;
 }) {
   const proxyURL = String(current["proxy-url"] || "");
   const tlsHandshakeTimeout = Number(current["tls-handshake-timeout-seconds"] || 0);
   const passthroughHeaders = Boolean(current["passthrough-headers"]);
   const nonstreamKeepalive = Number(current["nonstream-keepalive-interval"] || 0);
   const streaming = (current.streaming as Doc | undefined) ?? {};
-  const payload = isDoc(current.payload) ? current.payload : {};
-
-  const handlePayloadReplaceChange = (nextReplace: Doc[] | undefined) => {
-    const nextPayload: Doc = { ...payload };
-    if (nextReplace === undefined) {
-      delete nextPayload.replace;
-    } else {
-      nextPayload.replace = nextReplace;
-    }
-    onReplaceSection(patchNestedDoc(current, "payload", nextPayload));
-  };
 
   return (
     <div className="space-y-5">
@@ -1152,13 +1191,6 @@ function RequestsForm({
           </div>
         </div>
       </div>
-
-      {/* Payload Replace */}
-      <PayloadReplaceEditor
-        value={payload.replace}
-        onChange={handlePayloadReplaceChange}
-        onValidationChange={onValidationChange}
-      />
     </div>
   );
 }
