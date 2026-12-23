@@ -18,17 +18,19 @@ export async function getConfigPath<T>(path: string, fallback: T): Promise<{ val
 }
 
 /** Replace a nested v8 config subtree via PUT /v8/management/config/<path>. */
-export async function putConfigPath(path: string, body: unknown, etag?: string): Promise<void> {
-  await client.put(`/config/${path}`, body, etag ? { headers: { "If-Match": etag } } : undefined);
+export async function putConfigPath(path: string, body: unknown, etag?: string): Promise<string> {
+  const { headers } = await client.put(`/config/${path}`, body, etag ? { headers: { "If-Match": etag } } : undefined);
+  return (headers.etag as string) ?? "";
 }
 
 /** Delete a nested v8 config subtree via DELETE /v8/management/config/<path>, ignoring 404. */
-export async function deleteConfigPath(path: string, etag?: string): Promise<void> {
+export async function deleteConfigPath(path: string, etag?: string): Promise<string> {
   try {
-    await client.delete(`/config/${path}`, etag ? { headers: { "If-Match": etag } } : undefined);
+    const { headers } = await client.delete(`/config/${path}`, etag ? { headers: { "If-Match": etag } } : undefined);
+    return (headers.etag as string) ?? "";
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) {
-      return;
+      return etag ?? "";
     }
     throw error;
   }

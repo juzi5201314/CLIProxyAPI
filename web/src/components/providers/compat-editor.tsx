@@ -2,12 +2,14 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Boxes, Check, Eye, EyeOff, FlaskConical, Loader2, Plus, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
+import { normalizeRequestCompression, type RequestCompression } from "@/api/provider-compression";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -71,7 +73,7 @@ export interface CompatProvider {
   "request-retry"?: number;
   "max-concurrency"?: number;
   "service-tier"?: string;
-  "request-compression"?: string;
+  "request-compression"?: RequestCompression;
   "connection-pool"?: ConnectionPoolConfig;
   "request-scoped-errors"?: unknown[];
   "api-key-entries"?: CompatKeyEntry[];
@@ -189,8 +191,8 @@ export function CompatEditorSheet({
       ...rest,
       name: draft.name.trim(),
       "base-url": draft["base-url"].trim(),
-      models: normalizeModelsForSave(models),
     };
+    if (JSON.stringify(draft.models) !== JSON.stringify(provider.models)) cleaned.models = normalizeModelsForSave(models);
     onSave(cleaned);
   };
 
@@ -659,45 +661,30 @@ export function ServiceTierSelect({
 export function RequestCompressionSelect({
   value,
   onChange,
-  defaultMode = "auto",
+  inheritLabel,
 }: {
-  value?: string;
-  onChange: (next: string | undefined) => void;
-  defaultMode?: "auto" | "none";
+  value?: unknown;
+  onChange: (next: RequestCompression | undefined) => void;
+  inheritLabel?: string;
 }) {
   const { t } = useTranslation();
-  const normalized = (() => {
-    const raw = (value ?? "").trim().toLowerCase();
-    if (!raw) return defaultMode;
-    if (raw === "auto" || raw === "zstd" || raw === "gzip") return raw;
-    if (raw === "none" || raw === "off" || raw === "disabled" || raw === "false" || raw === "identity") return "none";
-    return defaultMode;
-  })();
 
   return (
     <Select
-      value={normalized}
-      onValueChange={(next) => onChange(next === defaultMode ? undefined : next)}
+      value={normalizeRequestCompression(value) ?? "inherit"}
+      onValueChange={(next) => onChange(normalizeRequestCompression(next))}
     >
-      <SelectTrigger className="h-8 w-52 text-xs">
+      <SelectTrigger className="w-52" aria-label={t("providers.requestCompression")}>
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        {defaultMode === "auto" ? (
-          <>
-            <SelectItem value="auto">{t("providers.requestCompressionAutoDefault")}</SelectItem>
-            <SelectItem value="zstd">{t("providers.requestCompressionZstd")}</SelectItem>
-            <SelectItem value="gzip">{t("providers.requestCompressionGzip")}</SelectItem>
-            <SelectItem value="none">{t("providers.requestCompressionNone")}</SelectItem>
-          </>
-        ) : (
-          <>
-            <SelectItem value="none">{t("providers.requestCompressionNoneDefault")}</SelectItem>
-            <SelectItem value="auto">{t("providers.requestCompressionAuto")}</SelectItem>
-            <SelectItem value="zstd">{t("providers.requestCompressionZstd")}</SelectItem>
-            <SelectItem value="gzip">{t("providers.requestCompressionGzip")}</SelectItem>
-          </>
-        )}
+        <SelectGroup>
+          <SelectItem value="inherit">{inheritLabel ?? t("providers.requestCompressionDefault")}</SelectItem>
+          <SelectItem value="auto">{t("providers.requestCompressionAuto")}</SelectItem>
+          <SelectItem value="zstd">{t("providers.requestCompressionZstd")}</SelectItem>
+          <SelectItem value="gzip">{t("providers.requestCompressionGzip")}</SelectItem>
+          <SelectItem value="none">{t("providers.requestCompressionNone")}</SelectItem>
+        </SelectGroup>
       </SelectContent>
     </Select>
   );

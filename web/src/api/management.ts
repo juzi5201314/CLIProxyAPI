@@ -1,4 +1,6 @@
 import { client, managementURL, v0 } from "./client";
+import { applyProviderEdit, type ProviderGroup } from "./provider-compression";
+import { deleteConfigPath, getConfigPath, putConfigPath } from "./v8-config";
 import { readSSEFrames } from "./sse";
 import { currentKey, useAuthStore } from "@/stores/auth";
 import { ApiError } from "./types";
@@ -268,8 +270,9 @@ export const config = {
     return { config: data as T, etag: (headers.etag as string) ?? "" };
   },
   /** PATCH /config/<path> merges the body object into the value at path. */
-  async patchPath(path: string, body: unknown, etag: string): Promise<void> {
-    await client.patch(`/config/${path}`, body, { headers: { "If-Match": etag } });
+  async patchPath(path: string, body: unknown, etag: string): Promise<string> {
+    const { headers } = await client.patch(`/config/${path}`, body, { headers: { "If-Match": etag } });
+    return (headers.etag as string) ?? "";
   },
   async getYAML(): Promise<{ yaml: string; etag: string }> {
     const { data, headers } = await client.get("/config.yaml", { responseType: "text", transformResponse: (r) => r });
@@ -544,128 +547,24 @@ export const providerLists = {
   },
 };
 
-const V8_SHARED_KEY_FIELDS = new Set([
-  "base-url",
-  "priority",
-  "disabled",
-  "prefix",
-  "proxy-url",
-  "headers",
-  "models",
-  "excluded-models",
-  "disable-cooling",
-  "request-retry",
-  "max-concurrency",
-  "request-scoped-errors",
-  "service-tier",
-  "request-compression",
-  "connection-pool",
-]);
-
-function stripAuthIndex<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
-  const { "auth-index": _a1, auth_index: _a2, ...rest } = obj;
-  return rest;
+export interface ProviderSnapshot {
+  value: ProviderGroup[];
+  etag: string;
 }
 
-/** V8 API-key provider list adapter over /v8/management/config/api-keys/:kind. */
+/** V8 API-key lists are edited one row at a time but stored as provider groups. */
 export const apiKeyProviders = {
-  async getList<T extends Record<string, unknown>>(kindId: string): Promise<T[]> {
-    let raw: unknown;
-    try {
-      const { data } = await client.get(`/config/api-keys/${encodeURIComponent(kindId)}`);
-      raw = data;
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 404) {
-        return [];
-      }
-      throw error;
-    }
-    if (!Array.isArray(raw)) return [];
-
-    if (kindId === "openai-compatibility") {
-      return raw.map((item) => {
-        const group = (item ?? {}) as Record<string, unknown>;
-        const { keys, ...rest } = group;
-        const entries = Array.isArray(keys) ? keys : (group["api-key-entries"] as unknown[] | undefined);
-        return {
-          ...rest,
-          ...(entries !== undefined ? { "api-key-entries": entries } : {}),
-        } as T;
-      });
-    }
-
-    const out: T[] = [];
-    for (const item of raw) {
-      const group = (item ?? {}) as Record<string, unknown>;
-      const { keys, name: _groupName, ...groupShared } = group;
-      const keyList = Array.isArray(keys) ? keys : [];
-      if (keyList.length === 0) continue;
-      for (const k of keyList) {
-        const keyObj = (k ?? {}) as Record<string, unknown>;
-        const merged: Record<string, unknown> = { ...groupShared, ...keyObj };
-        const groupPool = groupShared["connection-pool"];
-        const keyPool = keyObj["connection-pool"];
-        if (
-          groupPool &&
-          typeof groupPool === "object" &&
-          !Array.isArray(groupPool) &&
-          keyPool &&
-          typeof keyPool === "object" &&
-          !Array.isArray(keyPool)
-        ) {
-          merged["connection-pool"] = {
-            ...(groupPool as Record<string, unknown>),
-            ...(keyPool as Record<string, unknown>),
-          };
-        }
-        out.push(merged as T);
-      }
-    }
-    return out;
+  getList(kindId: string): Promise<ProviderSnapshot> {
+    return getConfigPath<ProviderGroup[]>(`api-keys/${encodeURIComponent(kindId)}`, []);
   },
 
-  async putList<T extends Record<string, unknown>>(kindId: string, items: T[]): Promise<void> {
-    const path = `/config/api-keys/${encodeURIComponent(kindId)}`;
-    if (items.length === 0) {
-      try {
-        await client.delete(path);
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 404) {
-          return;
-        }
-        throw error;
-      }
-      return;
-    }
-
-    if (kindId === "openai-compatibility") {
-      const payload = items.map((entry) => {
-        const { "api-key-entries": apiKeyEntries, ...rest } = stripAuthIndex(entry);
-        const cleanKeys = Array.isArray(apiKeyEntries)
-          ? apiKeyEntries.map((k) => stripAuthIndex((k ?? {}) as Record<string, unknown>))
-          : [];
-        return { ...rest, keys: cleanKeys };
-      });
-      await client.put(path, payload);
-      return;
-    }
-
-    const payload = items.map((entry, index) => {
-      const clean = stripAuthIndex(entry);
-      const group: Record<string, unknown> = { name: `${kindId}-${index + 1}` };
-      const keyEntry: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(clean)) {
-        if (v === undefined) continue;
-        if (V8_SHARED_KEY_FIELDS.has(k)) {
-          group[k] = v;
-        } else {
-          keyEntry[k] = v;
-        }
-      }
-      group.keys = [keyEntry];
-      return group;
-    });
-    await client.put(path, payload);
+  async saveEntry(kindId: string, index: number, entry: Record<string, unknown> | null, source: ProviderSnapshot | undefined): Promise<void> {
+    const path = `api-keys/${encodeURIComponent(kindId)}`;
+    // Existing indexes belong to the snapshot shown to the user, not a later refetch.
+    const { value, etag } = source ?? (await apiKeyProviders.getList(kindId));
+    const groups = applyProviderEdit(kindId, value, index, entry);
+    if (groups.length === 0) await deleteConfigPath(path, etag);
+    else await putConfigPath(path, groups, etag);
   },
 };
 

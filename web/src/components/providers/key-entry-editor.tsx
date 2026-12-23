@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AlertTriangle, CircleCheck, CircleX, FlaskConical, Loader2, Plus, Radio, X } from "lucide-react";
 import { toast } from "sonner";
+import type { RequestCompression } from "@/api/provider-compression";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -129,6 +130,7 @@ const KIND_WITH_SCOPED_ERRORS = new Set(["gemini", "interactions", "claude", "co
 export function KeyEntryEditorSheet({
   kind,
   entry,
+  inheritedCompression,
   isNew,
   onClose,
   onSave,
@@ -136,6 +138,7 @@ export function KeyEntryEditorSheet({
 }: {
   kind: KindMeta;
   entry: Entry;
+  inheritedCompression?: RequestCompression;
   isNew: boolean;
   onClose: () => void;
   onSave: (next: Entry) => void;
@@ -281,7 +284,8 @@ export function KeyEntryEditorSheet({
     } else {
       delete clean.name;
     }
-    onSave({ ...clean, models: normalizeModelsForSave(models) });
+    if (JSON.stringify(draft.models) !== JSON.stringify(entry.models)) clean.models = normalizeModelsForSave(models);
+    onSave(clean);
   };
 
   const isDirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(entry), [draft, entry]);
@@ -378,7 +382,7 @@ export function KeyEntryEditorSheet({
           <EditorSection title={t("providers.behavior")}>
             <div className="space-y-1">
               {behavior.map((row) => (
-                <BehaviorControl key={row.key} row={row} draft={draft} onPatch={patch} />
+                <BehaviorControl key={row.key} row={row} draft={draft} inheritedCompression={inheritedCompression} onPatch={patch} />
               ))}
               <ConnectionPoolEditor
                 value={draft["connection-pool"] as ConnectionPoolConfig | undefined}
@@ -516,7 +520,12 @@ function KeyFieldControl({ field, draft, onPatch, requiredBase }: { field: Scala
   );
 }
 
-function BehaviorControl({ row, draft, onPatch }: { row: BehaviorRow; draft: Entry; onPatch: (key: string, value: unknown) => void }) {
+function BehaviorControl({ row, draft, inheritedCompression, onPatch }: {
+  row: BehaviorRow;
+  draft: Entry;
+  inheritedCompression?: RequestCompression;
+  onPatch: (key: string, value: unknown) => void;
+}) {
   const { t } = useTranslation();
   const raw = draft[row.key];
   const hint = row.hintKey ? t(`providers.${row.hintKey}`) : undefined;
@@ -570,7 +579,8 @@ function BehaviorControl({ row, draft, onPatch }: { row: BehaviorRow; draft: Ent
         hint={hint}
         control={
           <RequestCompressionSelect
-            value={typeof raw === "string" ? raw : undefined}
+            value={raw}
+            inheritLabel={inheritedCompression && t("providers.requestCompressionGroup", { mode: inheritedCompression })}
             onChange={(value) => onPatch(row.key, value)}
           />
         }

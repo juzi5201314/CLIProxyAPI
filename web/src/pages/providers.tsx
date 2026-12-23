@@ -75,13 +75,19 @@ import {
   type KindMeta,
 } from "@/components/providers/provider-tools";
 import { KindPill } from "@/components/providers/kind-pill";
-import { apiKeyProviders } from "@/api/management";
-import { errMessage } from "@/api/types";
+import { apiKeyProviders, type ProviderSnapshot } from "@/api/management";
+import { providerEditorRows, type ProviderEditorRow } from "@/api/provider-compression";
+import { errMessage, errStatus } from "@/api/types";
 
-export interface ProviderRow {
+interface EditingProvider extends ProviderEditorRow {
   kind: KindMeta;
-  /** Position of the entry inside its server-side array; -1 marks a new entry. */
+  /** Index within this snapshot's flattened rows; -1 appends a new provider. */
   index: number;
+  source?: ProviderSnapshot;
+}
+
+export interface ProviderRow extends EditingProvider {
+  source: ProviderSnapshot;
   name: string;
   baseURL: string;
   priority?: number;
@@ -90,7 +96,6 @@ export interface ProviderRow {
   keyCount: number;
   modelCount: number;
   keys: string[];
-  entry: Entry;
 }
 
 type SortMode = "enabled" | "priority" | "name";
@@ -105,10 +110,10 @@ export function ProvidersPage() {
   const queryClient = useQueryClient();
 
   const overview = useQuery({
-    queryKey: ["providers-overview"],
-    queryFn: async (): Promise<Record<string, Entry[]>> => {
-      const lists = await Promise.all(ALL_KINDS.map((kind) => apiKeyProviders.getList<Entry>(kind.id)));
-      return Object.fromEntries(ALL_KINDS.map((kind, i) => [kind.id, lists[i]])) as Record<string, Entry[]>;
+    queryKey: ["providers-overview", "v8"],
+    queryFn: async () => {
+      const lists = await Promise.all(ALL_KINDS.map((kind) => apiKeyProviders.getList(kind.id)));
+      return Object.fromEntries(ALL_KINDS.map((kind, i) => [kind.id, lists[i]] as const));
     },
   });
 
@@ -136,8 +141,7 @@ export function ProvidersPage() {
       // ignore
     }
   };
-  const [compatEditing, setCompatEditing] = useState<{ index: number; provider: CompatProvider } | null>(null);
-  const [keyEditing, setKeyEditing] = useState<{ kind: KindMeta; index: number; entry: Entry } | null>(null);
+  const [editing, setEditing] = useState<EditingProvider | null>(null);
   const [secondary, setSecondary] = useState<"alias" | "excluded" | "settings" | "scoped-errors" | "keys" | null>(null);
   const [pendingDelete, setPendingDelete] = useState<ProviderRow | null>(null);
   const [addMenuOpen, setAddMenuOpen] = useState(false);
@@ -167,30 +171,29 @@ export function ProvidersPage() {
 
   /** Write one entry back to its list (index -1 appends; null deletes). */
   const persist = useMutation({
-    mutationFn: async ({ kind, index, entry }: { kind: KindMeta; index: number; entry: Entry | null }) => {
-      const fresh = await apiKeyProviders.getList<Entry>(kind.id);
-      let next: Entry[];
-      if (entry === null) {
-        next = fresh.filter((_, i) => i !== index);
-      } else if (index < 0) {
-        next = [...fresh, entry];
-      } else {
-        next = fresh.map((item, i) => (i === index ? entry : item));
-      }
-      await apiKeyProviders.putList(kind.id, next);
-    },
+    mutationFn: ({ target, entry }: { target: EditingProvider; entry: Entry | null }) =>
+      apiKeyProviders.saveEntry(target.kind.id, target.index, entry, target.source),
     onSuccess: () => {
       toast.success(t("common.saved"));
       void queryClient.invalidateQueries({ queryKey: ["providers-overview"] });
     },
-    onError: (error) => toast.error(errMessage(error)),
+    onError: (error) => {
+      if (errStatus(error) === 412) {
+        void queryClient.invalidateQueries({ queryKey: ["providers-overview"] });
+        toast.error(t("config.conflict"));
+      } else {
+        toast.error(errMessage(error));
+      }
+    },
   });
 
   const allRows = useMemo<ProviderRow[]>(() => {
     const data = overview.data ?? {};
     const out: ProviderRow[] = [];
     for (const kind of ALL_KINDS) {
-      (data[kind.id] ?? []).forEach((entry, index) => {
+      const source = data[kind.id];
+      if (!source) continue;
+      providerEditorRows(kind.id, source.value).forEach(({ entry, inheritedCompression }, index) => {
         const keys =
           kind.id === "openai-compatibility"
             ? ((entry["api-key-entries"] as Entry[] | undefined) ?? []).map((item) => String(item["api-key"] ?? "")).filter(Boolean)
@@ -204,6 +207,8 @@ export function ProvidersPage() {
         out.push({
           kind,
           index,
+          source,
+          inheritedCompression,
           name,
           baseURL,
           priority: typeof entry.priority === "number" ? entry.priority : undefined,
@@ -272,9 +277,10 @@ export function ProvidersPage() {
   const totalModelsCount = allRows.reduce((sum, r) => sum + r.modelCount, 0);
 
   const counts = useMemo(() => {
-    const data = overview.data ?? {};
-    return Object.fromEntries(ALL_KINDS.map((kind) => [kind.id, (data[kind.id] ?? []).length]));
-  }, [overview.data]);
+    const result: Record<string, number> = {};
+    for (const row of allRows) result[row.kind.id] = (result[row.kind.id] ?? 0) + 1;
+    return result;
+  }, [allRows]);
 
   const addProvider = (kind: KindMeta, seed?: { name?: string; baseURL?: string }) => {
     setLastKindId(kind.id);
@@ -286,28 +292,14 @@ export function ProvidersPage() {
     setAddMenuOpen(false);
     const seedName = seed?.name?.trim() ?? "";
     const seedBase = seed?.baseURL?.trim() ?? "";
-    if (kind.id === "openai-compatibility") {
-      setKeyEditing(null);
-      setCompatEditing({
-        index: -1,
-        provider: { name: seedName, "base-url": seedBase, models: [] },
-      });
-    } else {
-      setCompatEditing(null);
-      setKeyEditing({
-        kind,
-        index: -1,
-        entry: {
-          ...(seedName ? { name: seedName } : {}),
-          "api-key": "",
-          "base-url": seedBase,
-        },
-      });
-    }
+    const entry = kind.id === COMPAT_KIND.id
+      ? { name: seedName, "base-url": seedBase, models: [] }
+      : { ...(seedName ? { name: seedName } : {}), "api-key": "", "base-url": seedBase };
+    setEditing({ kind, index: -1, entry });
   };
 
   const deleteRow = (row: ProviderRow) => {
-    persist.mutate({ kind: row.kind, index: row.index, entry: null });
+    persist.mutate({ target: row, entry: null });
     setPendingDelete(null);
   };
 
@@ -321,7 +313,7 @@ export function ProvidersPage() {
       ...(currentExcluded.length > 0 ? { "excluded-models": currentExcluded } : {}),
       ...(!enabled ? { disabled: true } : {}),
     };
-    persist.mutate({ kind: row.kind, index: row.index, entry: nextEntry });
+    persist.mutate({ target: row, entry: nextEntry });
   };
 
   return (
@@ -588,8 +580,7 @@ export function ProvidersPage() {
               <ProviderCardElement
                 key={rowKey}
                 row={row}
-                onEdit={setCompatEditing}
-                onEditKey={setKeyEditing}
+                onEdit={setEditing}
                 onDelete={setPendingDelete}
                 onToggle={toggleDisabled}
                 onOpenModels={() => setInspectingModels(row)}
@@ -621,8 +612,7 @@ export function ProvidersPage() {
                   <ProviderTableRowElement
                     key={rowKey}
                     row={row}
-                    onEdit={setCompatEditing}
-                    onEditKey={setKeyEditing}
+                    onEdit={setEditing}
                     onDelete={setPendingDelete}
                     onToggle={toggleDisabled}
                     onOpenModels={() => setInspectingModels(row)}
@@ -636,30 +626,30 @@ export function ProvidersPage() {
       )}
 
       {/* Editors */}
-      {compatEditing ? (
+      {editing?.kind.id === COMPAT_KIND.id ? (
         <CompatEditorSheet
-          provider={compatEditing.provider}
-          isNew={compatEditing.index < 0}
-          onClose={() => setCompatEditing(null)}
-          onSelectKind={compatEditing.index < 0 ? (nextKind, seed) => addProvider(nextKind, seed) : undefined}
+          provider={editing.entry as CompatProvider}
+          isNew={editing.index < 0}
+          onClose={() => setEditing(null)}
+          onSelectKind={editing.index < 0 ? addProvider : undefined}
           onSave={(next) => {
-            persist.mutate({ kind: COMPAT_KIND, index: compatEditing.index, entry: next as Entry });
-            setCompatEditing(null);
+            persist.mutate({ target: editing, entry: next as Entry });
+            setEditing(null);
           }}
         />
       ) : null}
-
-      {keyEditing ? (
+      {editing && editing.kind.id !== COMPAT_KIND.id ? (
         <KeyEntryEditorSheet
-          key={keyEditing.kind.id}
-          kind={keyEditing.kind}
-          entry={keyEditing.entry}
-          isNew={keyEditing.index < 0}
-          onClose={() => setKeyEditing(null)}
-          onSelectKind={keyEditing.index < 0 ? (nextKind, seed) => addProvider(nextKind, seed) : undefined}
+          key={editing.kind.id}
+          kind={editing.kind}
+          entry={editing.entry}
+          inheritedCompression={editing.inheritedCompression}
+          isNew={editing.index < 0}
+          onClose={() => setEditing(null)}
+          onSelectKind={editing.index < 0 ? addProvider : undefined}
           onSave={(next) => {
-            persist.mutate({ kind: keyEditing.kind, index: keyEditing.index, entry: next });
-            setKeyEditing(null);
+            persist.mutate({ target: editing, entry: next });
+            setEditing(null);
           }}
         />
       ) : null}
@@ -726,15 +716,13 @@ function maskIdentity(entry: Entry, kind: KindMeta): string {
 function ProviderCardElement({
   row,
   onEdit,
-  onEditKey,
   onDelete,
   onToggle,
   onOpenModels,
   onOpenCurl,
 }: {
   row: ProviderRow;
-  onEdit: (value: { index: number; provider: CompatProvider }) => void;
-  onEditKey: (value: { kind: KindMeta; index: number; entry: Entry }) => void;
+  onEdit: (row: ProviderRow) => void;
   onDelete: (row: ProviderRow) => void;
   onToggle: (row: ProviderRow, enabled: boolean) => void;
   onOpenModels: () => void;
@@ -746,7 +734,6 @@ function ProviderCardElement({
 
   const Icon = KIND_ICONS[row.kind.id] ?? Boxes;
   const color = KIND_COLORS[row.kind.id] ?? KIND_COLORS["openai-compatibility"]!;
-  const isCompat = row.kind.id === "openai-compatibility";
   const defaultModelName = String(((row.entry.models as ModelEntry[] | undefined) ?? [])[0]?.name ?? "gpt-4o");
 
   const copyBaseURL = () => {
@@ -759,10 +746,7 @@ function ProviderCardElement({
     }
   };
 
-  const handleEdit = () => {
-    if (isCompat) onEdit({ index: row.index, provider: structuredClone(row.entry) as CompatProvider });
-    else onEditKey({ kind: row.kind, index: row.index, entry: structuredClone(row.entry) });
-  };
+  const handleEdit = () => onEdit(row);
 
   const jumpToPlayground = () => {
     navigate(`/playground?model=${encodeURIComponent(defaultModelName)}`);
@@ -938,15 +922,13 @@ function ProviderCardElement({
 function ProviderTableRowElement({
   row,
   onEdit,
-  onEditKey,
   onDelete,
   onToggle,
   onOpenModels,
   onOpenCurl,
 }: {
   row: ProviderRow;
-  onEdit: (value: { index: number; provider: CompatProvider }) => void;
-  onEditKey: (value: { kind: KindMeta; index: number; entry: Entry }) => void;
+  onEdit: (row: ProviderRow) => void;
   onDelete: (row: ProviderRow) => void;
   onToggle: (row: ProviderRow, enabled: boolean) => void;
   onOpenModels: () => void;
@@ -957,7 +939,6 @@ function ProviderTableRowElement({
   const [copiedBase, setCopiedBase] = useState(false);
 
   const Icon = KIND_ICONS[row.kind.id] ?? Boxes;
-  const isCompat = row.kind.id === "openai-compatibility";
   const defaultModelName = String(((row.entry.models as ModelEntry[] | undefined) ?? [])[0]?.name ?? "gpt-4o");
 
   const copyBaseURL = () => {
@@ -970,10 +951,7 @@ function ProviderTableRowElement({
     }
   };
 
-  const handleEdit = () => {
-    if (isCompat) onEdit({ index: row.index, provider: structuredClone(row.entry) as CompatProvider });
-    else onEditKey({ kind: row.kind, index: row.index, entry: structuredClone(row.entry) });
-  };
+  const handleEdit = () => onEdit(row);
 
   return (
     <TableRow className={`border-b border-slate-100 dark:border-slate-800/60 ${row.disabled ? "opacity-60 bg-slate-50/50 dark:bg-slate-900/50" : ""}`}>

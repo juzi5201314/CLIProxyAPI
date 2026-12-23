@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -52,16 +52,22 @@ import {
   MultimediaForm,
   OAuthForm,
   StringListChipsInput,
-  hasRemovedObjectKey,
 } from "@/components/config/config-section-forms";
-import {
-  PayloadConfigEditor,
-  validatePayloadConfigWire,
-} from "@/components/config/payload-rules-editor";
+import { PayloadProviderOptions } from "@/components/config/payload-model-rules-editor";
+import { PayloadConfigEditor, payloadEditError, validatePayloadConfigWire } from "@/components/config/payload-rules-editor";
+import type { PayloadEdits } from "@/components/config/payload-rules-model";
 import { config } from "@/api/management";
-import { putConfigPath } from "@/api/v8-config";
+import { deleteConfigPath, putConfigPath } from "@/api/v8-config";
 import { errMessage } from "@/api/types";
 import { cn } from "@/lib/utils";
+import {
+  clearSavedDrafts,
+  configSection,
+  isDoc,
+  planConfigWrites,
+  saveConfigWrites,
+  type ConfigDrafts,
+} from "./config-drafts";
 
 type Doc = Record<string, unknown>;
 
@@ -121,7 +127,6 @@ const HANDLED_PATHS: Record<string, string[]> = {
     "streaming.keepalive-seconds",
     "streaming.bootstrap-retries",
     "streaming.send-keepalive-before-ft",
-    "payload",
   ],
   upstream: [
     "codex.websocket-relay.idle-ttl",
@@ -463,30 +468,13 @@ export function ConfigPage() {
   const queryClient = useQueryClient();
   const doc = useQuery({ queryKey: ["config-doc"], queryFn: () => config.get<Doc>() });
 
-  const [tab, setTab] = useState(() => (searchParams.get("tab") === "yaml" ? "yaml" : "visual"));
+  const tab = searchParams.get("tab") === "yaml" ? "yaml" : "visual";
   const [activeSection, setActiveSection] = useState("routing");
-  const [drafts, setDrafts] = useState<Record<string, Doc>>({});
-  const [sectionErrors, setSectionErrors] = useState<Record<string, string | null>>({});
-  const [yamlDraft, setYamlDraft] = useState<string | null>(null);
-
-  const setSectionError = useCallback((name: string, error: string | null) => {
-    setSectionErrors((prev) => (prev[name] === error ? prev : { ...prev, [name]: error }));
-  }, []);
-
-  useEffect(() => {
-    const paramTab = searchParams.get("tab");
-    if (paramTab === "yaml" || paramTab === "visual") {
-      setTab(paramTab);
-    }
-  }, [searchParams]);
+  const [drafts, setDrafts] = useState<ConfigDrafts>({});
+  const [yamlDraft, setYamlDraft] = useState<{ yaml: string; etag: string } | null>(null);
 
   const handleTabChange = (nextTab: string) => {
-    setTab(nextTab);
-    if (nextTab === "yaml") {
-      setSearchParams({ tab: "yaml" }, { replace: true });
-    } else {
-      setSearchParams({}, { replace: true });
-    }
+    setSearchParams(nextTab === "yaml" ? { tab: "yaml" } : {}, { replace: true });
   };
 
   const sections = useMemo(() => {
@@ -505,84 +493,72 @@ export function ConfigPage() {
     }
   }, [sections, activeSection]);
 
-  const dirtySections = Object.keys(drafts);
+  const configDoc = doc.data?.config ?? {};
+  const dirtySections = Object.keys(drafts).filter((name) => drafts[name]?.dirty);
+  const setSectionDraft = (name: string, value: Doc, edits?: PayloadEdits) => {
+    const invalid = edits && Object.values(edits).some((edit) => edit.issues.length > 0);
+    setDrafts((current) => {
+      const next = { ...current };
+      const original = current[name]?.original ?? JSON.stringify(configSection(configDoc, name));
+      const dirty = invalid || JSON.stringify(value) !== original;
+      // A valid partial input such as "1." can still serialize to the original number.
+      if (dirty || edits) next[name] = { original, value, edits, dirty };
+      else delete next[name];
+      return next;
+    });
+  };
 
   const saveSection = useMutation({
-    mutationFn: async (name: string) => {
-      const validationError = sectionErrors[name];
-      if (validationError) {
-        toast.error(validationError);
-        return false;
-      }
-      const etag = doc.data?.etag ?? "";
-      const originalSection = (doc.data?.config ?? {})[name] ?? {};
-      const nextSection = drafts[name];
-      if (name === "requests" && isDoc(nextSection)) {
-        const origPayload = isDoc(originalSection) && isDoc(originalSection.payload) ? originalSection.payload : {};
-        const nextPayload = isDoc(nextSection.payload) ? nextSection.payload : {};
-        if (JSON.stringify(origPayload) !== JSON.stringify(nextPayload)) {
-          const wireError = validatePayloadConfigWire(t, nextPayload);
-          if (wireError) {
-            toast.error(wireError);
-            return false;
-          }
-        }
-      }
-      try {
-        if (hasRemovedObjectKey(originalSection, nextSection)) {
-          await putConfigPath(name, nextSection, etag);
-        } else {
-          await config.patchPath(name, nextSection, etag);
-        }
-        return true;
-      } catch (error) {
-        if (errMessage(error).includes("precondition_failed")) {
-          toast.error(t("config.conflict"));
-          await queryClient.invalidateQueries({ queryKey: ["config-doc"] });
+    mutationFn: async (names: string[]) => {
+      const payload = drafts.payload;
+      if (names.includes("payload") && payload) {
+        const error = payloadEditError(t, payload.edits) ?? validatePayloadConfigWire(t, payload.value);
+        if (error) {
+          toast.error(error);
           return false;
         }
-        throw error;
+      }
+      const writes = planConfigWrites(configDoc, drafts, names);
+      const saved: string[] = [];
+      try {
+        await saveConfigWrites(
+          writes,
+          doc.data?.etag ?? "",
+          ({ method, path, body }, etag) => {
+            if (method === "delete") return deleteConfigPath(path, etag);
+            if (method === "put") return putConfigPath(path, body, etag);
+            return config.patchPath(path, body, etag);
+          },
+          (sections) => saved.push(...sections),
+        );
+        return true;
+      } finally {
+        await queryClient.invalidateQueries({ queryKey: ["config-doc"] });
+        if (saved.length) {
+          setDrafts((current) => clearSavedDrafts(current, drafts, saved));
+          void queryClient.invalidateQueries({ queryKey: ["config-yaml"] });
+        }
       }
     },
-    onSuccess: (ok, name) => {
-      if (ok) {
-        toast.success(t("common.saved"));
-        setDrafts((current) => {
-          const next = { ...current };
-          delete next[name];
-          return next;
-        });
-        setSectionErrors((current) => {
-          if (!current[name]) return current;
-          const next = { ...current };
-          delete next[name];
-          return next;
-        });
-        void queryClient.invalidateQueries({ queryKey: ["config-doc"] });
-      }
+    onSuccess: (ok) => {
+      if (ok) toast.success(t("common.saved"));
     },
-    onError: (error) => toast.error(errMessage(error)),
+    onError: (error) => {
+      const message = errMessage(error);
+      toast.error(message.includes("precondition_failed") ? t("config.conflict") : message);
+    },
   });
-
-  const saveAll = async () => {
-    for (const name of dirtySections) {
-      const ok = await saveSection.mutateAsync(name);
-      if (!ok) return;
-    }
-  };
 
   const yaml = useQuery({
     queryKey: ["config-yaml"],
     queryFn: () => config.getYAML(),
     enabled: tab === "yaml",
   });
-  useEffect(() => {
-    if (yaml.data && yamlDraft === null) setYamlDraft(yaml.data.yaml);
-  }, [yaml.data]);
-
+  const yamlDirty = yamlDraft !== null && yamlDraft.yaml !== yaml.data?.yaml;
   const saveYaml = useMutation({
     mutationFn: async () => {
-      await config.putYAML(yamlDraft ?? "", yaml.data?.etag ?? "");
+      if (!yamlDraft?.etag) throw new Error("precondition_failed");
+      await config.putYAML(yamlDraft.yaml, yamlDraft.etag);
     },
     onSuccess: () => {
       toast.success(t("common.saved"));
@@ -600,75 +576,22 @@ export function ConfigPage() {
     },
   });
 
-  const setSectionDraft = (name: string, value: Doc) => {
-    setDrafts((current) => {
-      const next = { ...current };
-      const originalValue = (doc.data?.config ?? {})[name] ?? {};
-      if (JSON.stringify(value) === JSON.stringify(originalValue)) {
-        delete next[name];
-      } else {
-        next[name] = value;
-      }
-      return next;
-    });
-  };
-
-  const configDoc = (doc.data?.config ?? {}) as Doc;
-  const requestsOriginal = isDoc(configDoc.requests) ? configDoc.requests : {};
-  const requestsDraft = drafts.requests;
-  const requestsCurrent = requestsDraft ?? requestsOriginal;
-
-  const isSectionDirty = (sectionName: string): boolean => {
-    if (sectionName === "payload") {
-      const draft = drafts.requests;
-      if (!draft) return false;
-      const origPayload = isDoc(requestsOriginal.payload) ? requestsOriginal.payload : {};
-      const draftPayload = isDoc(draft.payload) ? draft.payload : {};
-      return JSON.stringify(draftPayload) !== JSON.stringify(origPayload);
-    }
-    if (sectionName === "requests") {
-      const draft = drafts.requests;
-      if (!draft) return false;
-      const stripPayload = (section: Doc): Doc => {
-        const copy = { ...section };
-        delete copy.payload;
-        return copy;
-      };
-      return JSON.stringify(stripPayload(draft)) !== JSON.stringify(stripPayload(requestsOriginal));
-    }
-    return dirtySections.includes(sectionName);
-  };
-
-  const dirtySectionCount = sections.filter((name) => isSectionDirty(name)).length;
-  const activeSectionDirty = isSectionDirty(activeSection);
-  const activeSectionSaveTarget = activeSection === "payload" ? "requests" : activeSection;
-
-  const applyPayloadDraft = (nextPayload: Doc) => {
-    const nextRequests: Doc = { ...requestsCurrent };
-    if (Object.keys(nextPayload).length === 0 && !isDoc(requestsOriginal.payload)) {
-      delete nextRequests.payload;
-    } else {
-      nextRequests.payload = nextPayload;
-    }
-    setSectionDraft("requests", nextRequests);
-  };
-
   return (
     <>
       <PageHeader title={t("nav.config")} subtitle={t("config.subtitle")}>
         {tab === "visual" ? (
           <>
-            {dirtySectionCount > 0 ? (
+            {dirtySections.length > 0 ? (
               <>
                 <span className="text-xs text-amber-500 font-medium">
                   <AlertTriangle className="mr-1 inline size-3.5" />
-                  {t("config.dirtyCount", { count: dirtySectionCount })}
+                  {t("config.dirtyCount", { count: dirtySections.length })}
                 </span>
-                <Button variant="outline" size="sm" className="h-8 rounded-xl text-xs" onClick={() => { setDrafts({}); setSectionErrors({}); }}>
+                <Button variant="outline" size="sm" className="h-8 rounded-xl text-xs" onClick={() => setDrafts({})} disabled={saveSection.isPending}>
                   <RotateCcw className="size-3.5" />
                   <span>{t("config.discard")}</span>
                 </Button>
-                <Button size="sm" className="h-8 gap-1.5 rounded-xl bg-blue-600 text-white shadow-xs text-xs hover:bg-blue-700" onClick={() => void saveAll()} disabled={saveSection.isPending}>
+                <Button size="sm" className="h-8 gap-1.5 rounded-xl bg-blue-600 text-white shadow-xs text-xs hover:bg-blue-700" onClick={() => saveSection.mutate(dirtySections)} disabled={saveSection.isPending}>
                   {saveSection.isPending ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
                   <span>{t("config.saveAll")}</span>
                 </Button>
@@ -677,12 +600,12 @@ export function ConfigPage() {
           </>
         ) : (
           <>
-            {yamlDraft !== null && yamlDraft !== yaml.data?.yaml ? <span className="text-xs text-amber-500">{t("config.dirty")}</span> : null}
-            <Button variant="outline" size="sm" className="h-8 rounded-xl text-xs" onClick={() => setYamlDraft(yaml.data?.yaml ?? "")} disabled={yamlDraft === yaml.data?.yaml}>
+            {yamlDirty ? <span className="text-xs text-amber-500">{t("config.dirty")}</span> : null}
+            <Button variant="outline" size="sm" className="h-8 rounded-xl text-xs" onClick={() => setYamlDraft(null)} disabled={!yamlDirty || saveYaml.isPending}>
               <RotateCcw className="size-3.5" />
               <span>{t("config.discard")}</span>
             </Button>
-            <Button size="sm" className="h-8 gap-1.5 rounded-xl bg-blue-600 text-white shadow-xs text-xs hover:bg-blue-700" onClick={() => saveYaml.mutate()} disabled={yamlDraft === null || yamlDraft === yaml.data?.yaml || saveYaml.isPending}>
+            <Button size="sm" className="h-8 gap-1.5 rounded-xl bg-blue-600 text-white shadow-xs text-xs hover:bg-blue-700" onClick={() => saveYaml.mutate()} disabled={!yamlDirty || saveYaml.isPending}>
               {saveYaml.isPending ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
               <span>{t("common.save")}</span>
             </Button>
@@ -711,11 +634,11 @@ export function ConfigPage() {
               </TabsTrigger>
             </TabsList>
 
-            {tab === "visual" && activeSectionDirty && (
+            {tab === "visual" && drafts[activeSection]?.dirty && (
               <Button
                 size="sm"
                 className="h-8 gap-1.5 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs"
-                onClick={() => saveSection.mutate(activeSectionSaveTarget)}
+                onClick={() => saveSection.mutate([activeSection])}
                 disabled={saveSection.isPending}
               >
                 {saveSection.isPending ? <Loader2 className="size-3.5 animate-spin" /> : <Check className="size-3.5" />}
@@ -732,7 +655,7 @@ export function ConfigPage() {
                 {sections.map((name) => {
                   const Icon = SECTION_ICONS[name] ?? Settings2;
                   const label = SECTION_LABELS[name] ?? name;
-                  const isDirty = isSectionDirty(name);
+                  const isDirty = drafts[name]?.dirty;
                   const isSelected = activeSection === name;
                   return (
                     <button
@@ -761,25 +684,14 @@ export function ConfigPage() {
               {/* Right Configuration Form */}
               <div className="card-surface p-5 min-h-[480px]">
                 {activeSection && doc.data ? (
-                  activeSection === "payload" ? (
-                    <ConfigSectionEditor
-                      key="payload"
-                      name="payload"
-                      original={isDoc(requestsOriginal.payload) ? requestsOriginal.payload : {}}
-                      draft={requestsDraft && isDoc(requestsDraft.payload) ? requestsDraft.payload : undefined}
-                      onChange={applyPayloadDraft}
-                      onValidationChange={(error) => setSectionError("requests", error)}
-                    />
-                  ) : (
-                    <ConfigSectionEditor
-                      key={activeSection}
-                      name={activeSection}
-                      original={(doc.data.config[activeSection] ?? {}) as Doc}
-                      draft={drafts[activeSection]}
-                      onChange={(next) => setSectionDraft(activeSection, next)}
-                      onValidationChange={(error) => setSectionError(activeSection, error)}
-                    />
-                  )
+                  <ConfigSectionEditor
+                    key={activeSection}
+                    name={activeSection}
+                    current={drafts[activeSection]?.value ?? configSection(configDoc, activeSection)}
+                    edits={drafts[activeSection]?.edits}
+                    apiKeys={configDoc["api-keys"]}
+                    onChange={(next, edits) => setSectionDraft(activeSection, next, edits)}
+                  />
                 ) : null}
               </div>
             </div>
@@ -792,12 +704,17 @@ export function ConfigPage() {
             ) : (
               <div className="card-surface overflow-hidden p-3">
                 <CodeMirror
-                  value={yamlDraft ?? yaml.data.yaml}
+                  value={yamlDraft?.yaml ?? yaml.data.yaml}
+                  readOnly={saveYaml.isPending}
                   height="75vh"
                   theme={resolvedTheme === "dark" ? oneDark : githubLight}
                   extensions={[yamlLanguage()]}
                   basicSetup={{ foldGutter: true, highlightActiveLine: true, lineNumbers: true }}
-                  onChange={(value) => setYamlDraft(value)}
+                  onChange={(value) => {
+                    const base = yaml.data;
+                    if (!base) return;
+                    setYamlDraft((draft) => value === base.yaml ? null : { yaml: value, etag: draft?.etag ?? base.etag });
+                  }}
                   className="overflow-hidden rounded-xl border border-border text-xs font-mono"
                 />
                 <p className="text-muted-foreground mt-2 px-1 text-xs">{t("config.yamlHint")}</p>
@@ -814,18 +731,18 @@ export function ConfigPage() {
 
 function ConfigSectionEditor({
   name,
-  original,
-  draft,
+  current,
+  edits,
+  apiKeys,
   onChange,
-  onValidationChange,
 }: {
   name: string;
-  original: Doc;
-  draft: Doc | undefined;
-  onChange: (value: Doc) => void;
-  onValidationChange?: (error: string | null) => void;
+  current: Doc;
+  edits?: PayloadEdits;
+  apiKeys: unknown;
+  onChange: (value: Doc, edits?: PayloadEdits) => void;
 }) {
-  const current = draft ?? original;
+  const { t } = useTranslation();
   const handled = HANDLED_PATHS[name];
   const [mode, setMode] = useState<"form" | "raw">("form");
   const [rawText, setRawText] = useState("");
@@ -851,8 +768,12 @@ function ConfigSectionEditor({
           className="h-7 text-xs rounded-lg"
           onClick={() => {
             if (mode === "form") {
+              const error = payloadEditError(t, edits);
+              if (error) {
+                toast.error(error);
+                return;
+              }
               setRawText(JSON.stringify(current, null, 2));
-              onValidationChange?.(null);
             }
             setMode(mode === "form" ? "raw" : "form");
           }}
@@ -875,7 +796,15 @@ function ConfigSectionEditor({
             className="h-8 rounded-xl bg-blue-600 text-white text-xs"
             onClick={() => {
               try {
-                const parsed = JSON.parse(rawText) as Doc;
+                const parsed: unknown = JSON.parse(rawText);
+                if (!isDoc(parsed)) {
+                  toast.error("配置分区必须是 JSON 对象");
+                  return;
+                }
+                if (name === "requests" && "payload" in parsed) {
+                  toast.error("请在「请求体规则 (Payload)」分区编辑 payload");
+                  return;
+                }
                 onChange(parsed);
                 toast.success("已应用 JSON 修改");
               } catch (e) {
@@ -893,7 +822,9 @@ function ConfigSectionEditor({
           ) : name === "requests" ? (
             <RequestsForm current={current} update={update} />
           ) : name === "payload" ? (
-            <PayloadConfigEditor value={current} onChange={onChange} onValidationChange={onValidationChange} />
+            <PayloadProviderOptions apiKeys={apiKeys}>
+              <PayloadConfigEditor value={current} edits={edits} onChange={onChange} />
+            </PayloadProviderOptions>
           ) : name === "upstream" ? (
             <UpstreamForm current={current} update={update} />
           ) : name === "client" ? (
@@ -1849,10 +1780,6 @@ type GenericFieldProps = {
   onChange: (next: unknown) => void;
   depth: number;
 };
-
-function isDoc(value: unknown): value is Doc {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function hasVisibleEntries(value: Doc, hidden: string[], prefix = ""): boolean {
   return Object.entries(value).some(([key, child]) => {

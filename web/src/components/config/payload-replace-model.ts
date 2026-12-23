@@ -207,23 +207,22 @@ export function cloneReplaceRuleDraft(rule: PayloadReplaceRuleDraft): PayloadRep
   };
 }
 
+export function parsePayloadValue(path: string, value: unknown): PayloadMatchRowDraft {
+  const id = createDraftId("param");
+  if (typeof value === "string") return { id, path, kind: "string", text: value };
+  if (typeof value === "number") return { id, path, kind: "number", text: String(value) };
+  if (typeof value === "boolean") return { id, path, kind: "boolean", text: String(value) };
+  if (value == null) return { id, path, kind: "null", text: "" };
+  return { id, path, kind: "json", text: JSON.stringify(value) };
+}
+
 function parseMatchRowsFromWire(raw: unknown): PayloadMatchRowDraft[] {
   if (!Array.isArray(raw)) return [];
   const rows: PayloadMatchRowDraft[] = [];
   for (const entry of raw) {
     if (!isPlainObject(entry)) continue;
     for (const [path, value] of Object.entries(entry)) {
-      if (typeof value === "string") {
-        rows.push({ id: createDraftId("match"), path, kind: "string", text: value });
-      } else if (typeof value === "number") {
-        rows.push({ id: createDraftId("match"), path, kind: "number", text: String(value) });
-      } else if (typeof value === "boolean") {
-        rows.push({ id: createDraftId("match"), path, kind: "boolean", text: value ? "true" : "false" });
-      } else if (value === null) {
-        rows.push({ id: createDraftId("match"), path, kind: "null", text: "" });
-      } else {
-        rows.push({ id: createDraftId("match"), path, kind: "json", text: JSON.stringify(value) });
-      }
+      rows.push(parsePayloadValue(path, value));
     }
   }
   return rows;
@@ -247,10 +246,10 @@ export function parseModelRuleFromWire(raw: unknown): PayloadModelRuleDraft {
   }));
   return {
     id: createDraftId("model"),
-    name: typeof obj.name === "string" ? obj.name : "",
-    provider: typeof obj.provider === "string" ? obj.provider : "",
-    protocol: typeof obj.protocol === "string" ? obj.protocol : "",
-    fromProtocol: typeof obj["from-protocol"] === "string" ? obj["from-protocol"] : "",
+    name: String(obj.name ?? ""),
+    provider: String(obj.provider ?? ""),
+    protocol: String(obj.protocol ?? ""),
+    fromProtocol: String(obj["from-protocol"] ?? ""),
     headers,
     match: parseMatchRowsFromWire(obj.match),
     notMatch: parseMatchRowsFromWire(obj["not-match"]),
@@ -389,7 +388,7 @@ export function parsePositionsText(text: string): {
   return { values, validNumbers, hasInvalid };
 }
 
-export function serializeMatchRowValue(row: PayloadMatchRowDraft): { ok: boolean; value: unknown } {
+export function serializePayloadValue(row: PayloadMatchRowDraft): { ok: boolean; value: unknown } {
   switch (row.kind) {
     case "string":
       return { ok: true, value: row.text };
@@ -421,8 +420,8 @@ function serializeMatchRowsToWire(rows: PayloadMatchRowDraft[]): Record<string, 
   for (const row of rows) {
     const path = row.path.trim();
     if (!path) continue;
-    const serialized = serializeMatchRowValue(row);
-    out.push({ [path]: serialized.ok ? serialized.value : row.text });
+    const serialized = serializePayloadValue(row);
+    if (serialized.ok) out.push({ [path]: serialized.value });
   }
   return out.length > 0 ? out : undefined;
 }
@@ -528,7 +527,7 @@ export function validateModelRuleDrafts(models: PayloadModelRuleDraft[]): Payloa
     const checkMatchRows = (rows: PayloadMatchRowDraft[], field: "match" | "not-match") => {
       rows.forEach((row, rowIndex) => {
         if (row.path.trim() === "") return;
-        const res = serializeMatchRowValue(row);
+        const res = serializePayloadValue(row);
         if (!res.ok) {
           issues.push({
             code: row.kind === "number" ? "match_invalid_number" : "match_invalid_json",

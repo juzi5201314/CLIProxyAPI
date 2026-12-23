@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import {
@@ -26,6 +26,7 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { PayloadModelsEditor } from "@/components/config/payload-model-rules-editor";
+import { editPayloadRules, type PayloadEdits } from "@/components/config/payload-rules-model";
 import {
   PAYLOAD_REPLACE_ROLES,
   cloneReplaceRuleDraft,
@@ -36,7 +37,6 @@ import {
   parsePositionsText,
   serializePayloadReplaceRules,
   validatePayloadReplaceDrafts,
-  type ConfigDoc,
   type PayloadReplaceRuleDraft,
   type PayloadReplaceTargetDraft,
   type PayloadReplaceValidationIssue,
@@ -74,25 +74,16 @@ function moveItem<T>(list: T[], from: number, to: number): T[] {
 export function PayloadReplaceEditor({
   value,
   onChange,
-  onValidationChange,
+  edit,
 }: {
   value: unknown;
-  onChange: (nextReplace: ConfigDoc[] | undefined) => void;
-  onValidationChange?: (firstError: string | null) => void;
+  onChange: (next: NonNullable<PayloadEdits["replace"]>) => void;
+  edit?: PayloadEdits["replace"];
 }) {
   const { t } = useTranslation();
-  const [rules, setRules] = useState<PayloadReplaceRuleDraft[]>(() => parsePayloadReplaceRules(value));
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const lastEmittedSigRef = useRef<string>(JSON.stringify(value ?? null));
-
-  const propSig = JSON.stringify(value ?? null);
-  useEffect(() => {
-    if (propSig === lastEmittedSigRef.current) return;
-    lastEmittedSigRef.current = propSig;
-    setRules(parsePayloadReplaceRules(value));
-  }, [propSig, value]);
-
-  const issues = useMemo(() => validatePayloadReplaceDrafts(rules), [rules]);
+  const rules = useMemo(() => edit?.rules ?? parsePayloadReplaceRules(value), [edit, value]);
+  const issues = useMemo(() => edit?.issues ?? validatePayloadReplaceDrafts(rules), [edit, rules]);
 
   const issuesByRule = useMemo(() => {
     const map = new Map<number, PayloadReplaceValidationIssue[]>();
@@ -104,31 +95,8 @@ export function PayloadReplaceEditor({
     return map;
   }, [issues]);
 
-  const firstError = useMemo(
-    () => (issues[0] ? formatPayloadReplaceIssue(t, issues[0]) : null),
-    [issues, t],
-  );
-
-  const onValidationChangeRef = useRef(onValidationChange);
-  useEffect(() => {
-    onValidationChangeRef.current = onValidationChange;
-  }, [onValidationChange]);
-
-  useEffect(() => {
-    onValidationChangeRef.current?.(firstError);
-  }, [firstError]);
-
-  useEffect(() => {
-    return () => {
-      onValidationChangeRef.current?.(null);
-    };
-  }, []);
-
   const commitRules = (nextRules: PayloadReplaceRuleDraft[]) => {
-    setRules(nextRules);
-    const wire = serializePayloadReplaceRules(nextRules);
-    lastEmittedSigRef.current = JSON.stringify(wire ?? null);
-    onChange(wire);
+    onChange(editPayloadRules(nextRules, validatePayloadReplaceDrafts, serializePayloadReplaceRules));
   };
 
   const handleAddRule = () => {

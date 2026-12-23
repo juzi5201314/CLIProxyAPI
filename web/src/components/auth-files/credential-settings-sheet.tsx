@@ -26,6 +26,7 @@ import { EditorSection, HeadersEditor, RequestCompressionSelect, ServiceTierSele
 import { ExcludedModelsEditor, NumberValue, ScopedErrorsEditor } from "@/components/providers/model-editor";
 import { CredentialCustomModelsEditor, normalizeCredentialModels } from "@/components/auth-files/custom-models-editor";
 import { credentials } from "@/api/management";
+import { normalizeRequestCompression, type RequestCompression } from "@/api/provider-compression";
 import { errMessage, type AuthFileEntry, type CredentialModelEntry } from "@/api/types";
 import { clearCachedModels, getCachedModels, saveCachedModels } from "@/lib/models-cache";
 
@@ -42,7 +43,7 @@ interface CredentialDraft {
   proxy_url: string;
   note: string;
   service_tier: string | undefined;
-  request_compression: string | undefined;
+  request_compression: RequestCompression | undefined;
   disable_cooling: boolean | undefined;
   websockets: boolean;
   disable_codex_cloaking: boolean | undefined;
@@ -60,17 +61,6 @@ function normalizeServiceTier(raw?: string): string | undefined {
   const tier = (raw ?? "").trim().toLowerCase();
   if (!tier || tier === "auto") return undefined;
   return tier;
-}
-
-function normalizeOAuthRequestCompression(raw?: string): string | undefined {
-  const mode = (raw ?? "").trim().toLowerCase();
-  if (!mode || mode === "none" || mode === "off" || mode === "disabled" || mode === "false" || mode === "identity") {
-    return undefined;
-  }
-  if (mode === "auto" || mode === "zstd" || mode === "gzip") {
-    return mode;
-  }
-  return undefined;
 }
 
 function normalizeHeadersRecord(raw?: Record<string, string>): Record<string, string> {
@@ -105,7 +95,7 @@ function createInitialDraft(entry: AuthFileEntry): CredentialDraft {
     proxy_url: entry.proxy_url ?? "",
     note: entry.note ?? "",
     service_tier: normalizeServiceTier(entry.service_tier),
-    request_compression: normalizeOAuthRequestCompression(entry.request_compression),
+    request_compression: normalizeRequestCompression(entry.request_compression),
     disable_cooling: typeof entry.disable_cooling === "boolean" ? entry.disable_cooling : undefined,
     websockets: Boolean(entry.websockets),
     disable_codex_cloaking: typeof entry.disable_codex_cloaking === "boolean" ? entry.disable_codex_cloaking : undefined,
@@ -177,12 +167,8 @@ function buildPatchFields(
     }
   }
 
-  if (capabilities.supportsRequestCompression) {
-    const nextComp = normalizeOAuthRequestCompression(draft.request_compression);
-    const initComp = normalizeOAuthRequestCompression(initial.request_compression);
-    if (nextComp !== initComp) {
-      fields.request_compression = nextComp ?? null;
-    }
+  if (capabilities.supportsRequestCompression && draft.request_compression !== initial.request_compression) {
+    fields.request_compression = draft.request_compression ?? null;
   }
 
   if (draft.disable_cooling !== initial.disable_cooling) {
@@ -507,7 +493,7 @@ export function CredentialSettingsSheet({
                       hint={t("providers.oauthRequestCompressionHint")}
                       control={
                         <RequestCompressionSelect
-                          defaultMode="none"
+                          inheritLabel={t("providers.oauthRequestCompressionInherit")}
                           value={draft.request_compression}
                           onChange={(value) => patchDraft("request_compression", value)}
                         />

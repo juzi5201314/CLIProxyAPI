@@ -3,26 +3,26 @@ import {
   createEmptyModelRule,
   createEmptyStringRow,
   parseModelRulesFromWire,
+  parsePayloadValue,
   serializeModelRulesToWire,
+  serializePayloadValue,
   validateModelRuleDrafts,
   type ConfigDoc,
+  type PayloadMatchRowDraft,
   type PayloadModelRuleDraft,
+  type PayloadReplaceRuleDraft,
+  type PayloadReplaceValidationIssue,
   type PayloadStringRowDraft,
-} from "@/components/config/payload-replace-model";
+} from "./payload-replace-model.ts";
 
-export type PayloadParamValueKind = "string" | "number" | "boolean" | "null" | "json";
-
-export interface PayloadParamRowDraft {
-  id: string;
-  path: string;
-  kind: PayloadParamValueKind;
-  text: string;
-}
+export type PayloadParamRowDraft = PayloadMatchRowDraft;
+export type PayloadParamValueKind = PayloadParamRowDraft["kind"];
 
 export interface PayloadRawParamRowDraft {
   id: string;
   path: string;
   raw: string;
+  original?: unknown;
 }
 
 export interface PayloadParamsRuleDraft {
@@ -50,6 +50,7 @@ export type PayloadRuleValidationCode =
   | "match_invalid_json"
   | "params_empty"
   | "param_path_blank"
+  | "param_path_duplicate"
   | "param_number_invalid"
   | "param_json_invalid"
   | "raw_value_empty"
@@ -153,30 +154,9 @@ export function clonePayloadFilterRule(rule: PayloadFilterRuleDraft): PayloadFil
   };
 }
 
-function parseParamRow(path: string, value: unknown): PayloadParamRowDraft {
-  if (typeof value === "string") {
-    return { id: createDraftId("param"), path, kind: "string", text: value };
-  }
-  if (typeof value === "number") {
-    return { id: createDraftId("param"), path, kind: "number", text: String(value) };
-  }
-  if (typeof value === "boolean") {
-    return { id: createDraftId("param"), path, kind: "boolean", text: value ? "true" : "false" };
-  }
-  if (value === null || value === undefined) {
-    return { id: createDraftId("param"), path, kind: "null", text: "" };
-  }
-  return { id: createDraftId("param"), path, kind: "json", text: JSON.stringify(value) ?? "" };
-}
-
 function parseRawParamRow(path: string, value: unknown): PayloadRawParamRowDraft {
-  const raw =
-    typeof value === "string"
-      ? value
-      : value === undefined
-        ? ""
-        : (JSON.stringify(value) ?? "");
-  return { id: createDraftId("param"), path, raw };
+  const raw = typeof value === "string" ? value : JSON.stringify(value);
+  return { id: createDraftId("param"), path, raw, original: value };
 }
 
 function parseParamsRuleFromWire(raw: unknown): PayloadParamsRuleDraft {
@@ -185,7 +165,7 @@ function parseParamsRuleFromWire(raw: unknown): PayloadParamsRuleDraft {
   return {
     id: createDraftId("rule"),
     models: parseModelRulesFromWire(obj.models),
-    params: Object.entries(paramsRaw).map(([path, value]) => parseParamRow(path, value)),
+    params: Object.entries(paramsRaw).map(([path, value]) => parsePayloadValue(path, value)),
   };
 }
 
@@ -226,48 +206,40 @@ export function parsePayloadFilterRules(raw: unknown): PayloadFilterRuleDraft[] 
   return raw.map(parseFilterRuleFromWire);
 }
 
-export function serializePayloadParamValue(row: PayloadParamRowDraft): { ok: boolean; value: unknown } {
-  switch (row.kind) {
-    case "string":
-      return { ok: true, value: row.text };
-    case "boolean":
-      return { ok: true, value: row.text === "true" };
-    case "null":
-      return { ok: true, value: null };
-    case "number": {
-      const trimmed = row.text.trim();
-      if (trimmed === "") return { ok: false, value: 0 };
-      const parsed = Number(trimmed);
-      if (!Number.isFinite(parsed)) return { ok: false, value: 0 };
-      return { ok: true, value: parsed };
-    }
-    case "json": {
-      const trimmed = row.text.trim();
-      if (trimmed === "") return { ok: false, value: null };
-      try {
-        return { ok: true, value: JSON.parse(trimmed) as unknown };
-      } catch {
-        return { ok: false, value: null };
-      }
-    }
-  }
+export interface PayloadRuleEdit<T, I = PayloadRuleValidationIssue> {
+  rules: T[];
+  issues: I[];
+  wire: ConfigDoc[] | undefined;
+}
+
+export interface PayloadEdits {
+  override?: PayloadRuleEdit<PayloadParamsRuleDraft>;
+  default?: PayloadRuleEdit<PayloadParamsRuleDraft>;
+  "override-raw"?: PayloadRuleEdit<PayloadRawRuleDraft>;
+  "default-raw"?: PayloadRuleEdit<PayloadRawRuleDraft>;
+  filter?: PayloadRuleEdit<PayloadFilterRuleDraft>;
+  replace?: PayloadRuleEdit<PayloadReplaceRuleDraft, PayloadReplaceValidationIssue>;
+}
+
+/** Keep invalid input in the typed draft, never in an expert-mode or server document. */
+export function editPayloadRules<T, I>(
+  rules: T[],
+  validate: (rules: T[]) => I[],
+  serialize: (rules: T[]) => ConfigDoc[] | undefined,
+): PayloadRuleEdit<T, I> {
+  const issues = validate(rules);
+  return { rules, issues, wire: issues.length ? undefined : serialize(rules) };
 }
 
 export function isPayloadParamValueInvalid(row: PayloadParamRowDraft): boolean {
   if (row.kind !== "number" && row.kind !== "json") return false;
-  return !serializePayloadParamValue(row).ok;
+  return !serializePayloadValue(row).ok;
 }
 
 export function serializePayloadParamsRules(rules: PayloadParamsRuleDraft[]): ConfigDoc[] | undefined {
   if (rules.length === 0) return undefined;
   return rules.map((rule) => {
-    const params: ConfigDoc = {};
-    for (const row of rule.params) {
-      const path = row.path.trim();
-      if (!path) continue;
-      const serialized = serializePayloadParamValue(row);
-      params[path] = serialized.ok ? serialized.value : row.text;
-    }
+    const params = Object.fromEntries(rule.params.map((row) => [row.path.trim(), serializePayloadValue(row).value]));
     return {
       models: serializeModelRulesToWire(rule.models),
       params,
@@ -278,12 +250,11 @@ export function serializePayloadParamsRules(rules: PayloadParamsRuleDraft[]): Co
 export function serializePayloadRawRules(rules: PayloadRawRuleDraft[]): ConfigDoc[] | undefined {
   if (rules.length === 0) return undefined;
   return rules.map((rule) => {
-    const params: ConfigDoc = {};
-    for (const row of rule.params) {
-      const path = row.path.trim();
-      if (!path) continue;
-      params[path] = row.raw;
-    }
+    const params = Object.fromEntries(rule.params.map(({ path, raw, original }) => {
+      // A YAML null skips the write; the JSON fragment "null" explicitly writes null.
+      const unchanged = typeof original !== "string" && JSON.stringify(original) === raw;
+      return [path.trim(), unchanged ? original : raw];
+    }));
     return {
       models: serializeModelRulesToWire(rule.models),
       params,
@@ -310,7 +281,7 @@ function appendModelIssues(
 }
 
 export function validatePayloadParamsRulesDrafts(
-  rules: PayloadParamsRuleDraft[],
+  rules: (PayloadParamsRuleDraft | PayloadRawRuleDraft)[],
 ): PayloadRuleValidationIssue[] {
   const issues: PayloadRuleValidationIssue[] = [];
   rules.forEach((rule, ruleIndex) => {
@@ -319,18 +290,23 @@ export function validatePayloadParamsRulesDrafts(
       issues.push({ ruleIndex, code: "params_empty" });
       return;
     }
-    rule.params.forEach((row, rowIndex) => {
-      if (row.path.trim() === "") {
-        issues.push({ ruleIndex, code: "param_path_blank", itemIndex: rowIndex });
-        return;
+    const paths = new Set<string>();
+    rule.params.forEach((row, itemIndex) => {
+      const path = row.path.trim();
+      if (!path) {
+        issues.push({ ruleIndex, code: "param_path_blank", itemIndex });
+      } else if (paths.has(path)) {
+        issues.push({ ruleIndex, code: "param_path_duplicate", itemIndex });
+      } else if ("raw" in row) {
+        if (isPayloadRawValueInvalid(row)) {
+          const code = row.raw.trim() ? "raw_value_invalid_json" : "raw_value_empty";
+          issues.push({ ruleIndex, code, itemIndex });
+        }
+      } else if (isPayloadParamValueInvalid(row)) {
+        const code = row.kind === "number" ? "param_number_invalid" : "param_json_invalid";
+        issues.push({ ruleIndex, code, itemIndex });
       }
-      if (isPayloadParamValueInvalid(row)) {
-        issues.push({
-          ruleIndex,
-          code: row.kind === "number" ? "param_number_invalid" : "param_json_invalid",
-          itemIndex: rowIndex,
-        });
-      }
+      paths.add(path);
     });
   });
   return issues;
@@ -350,31 +326,6 @@ function isRawJSONValid(raw: string): boolean {
 export function isPayloadRawValueInvalid(row: PayloadRawParamRowDraft): boolean {
   if (row.path.trim() === "") return false;
   return row.raw.trim() === "" || !isRawJSONValid(row.raw);
-}
-
-export function validatePayloadRawRulesDrafts(rules: PayloadRawRuleDraft[]): PayloadRuleValidationIssue[] {
-  const issues: PayloadRuleValidationIssue[] = [];
-  rules.forEach((rule, ruleIndex) => {
-    appendModelIssues(issues, rule.models, ruleIndex);
-    if (rule.params.length === 0) {
-      issues.push({ ruleIndex, code: "params_empty" });
-      return;
-    }
-    rule.params.forEach((row, rowIndex) => {
-      if (row.path.trim() === "") {
-        issues.push({ ruleIndex, code: "param_path_blank", itemIndex: rowIndex });
-        return;
-      }
-      if (row.raw.trim() === "") {
-        issues.push({ ruleIndex, code: "raw_value_empty", itemIndex: rowIndex });
-        return;
-      }
-      if (!isRawJSONValid(row.raw)) {
-        issues.push({ ruleIndex, code: "raw_value_invalid_json", itemIndex: rowIndex });
-      }
-    });
-  });
-  return issues;
 }
 
 export function validatePayloadFilterRulesDrafts(

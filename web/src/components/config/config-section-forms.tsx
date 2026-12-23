@@ -17,20 +17,6 @@ import { cn } from "@/lib/utils";
 
 export type ConfigDoc = Record<string, unknown>;
 
-function isPlainObject(value: unknown): value is ConfigDoc {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Return true if any nested mapping key present in `original` was removed in `draft`. */
-export function hasRemovedObjectKey(original: unknown, draft: unknown): boolean {
-  if (!isPlainObject(original) || !isPlainObject(draft)) return false;
-  for (const [key, origVal] of Object.entries(original)) {
-    if (!(key in draft)) return true;
-    if (isPlainObject(origVal) && hasRemovedObjectKey(origVal, draft[key])) return true;
-  }
-  return false;
-}
-
 /** Delete keys whose value is undefined/empty-object so we never emit empty v8 sub-containers. */
 export function patchNestedDoc(parent: ConfigDoc, key: string, child: ConfigDoc): ConfigDoc {
   const cleaned: ConfigDoc = {};

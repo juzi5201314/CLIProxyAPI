@@ -1,8 +1,7 @@
-import { useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { createContext, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, ChevronDown, ChevronRight, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
-import { apiKeyProviders } from "@/api/management";
+import { providerNames } from "@/api/provider-compression";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -15,7 +14,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { ALL_KINDS, type Entry } from "@/components/providers/provider-tools";
+import { Textarea } from "@/components/ui/textarea";
+import { ALL_KINDS } from "@/components/providers/provider-tools";
 import { cn } from "@/lib/utils";
 import {
   PAYLOAD_FROM_PROTOCOLS,
@@ -45,7 +45,6 @@ export function PayloadModelsEditor({
   tPrefix?: "config.payloadReplace" | "config.payloadRules";
 }) {
   const { t } = useTranslation();
-  const { options: providerOptions, loading: providerOptionsLoading } = useProviderEntryOptions();
 
   return (
     <div className="space-y-2.5">
@@ -78,8 +77,6 @@ export function PayloadModelsEditor({
             <ModelRuleRow
               key={model.id}
               model={model}
-              providerOptions={providerOptions}
-              providerOptionsLoading={providerOptionsLoading}
               tPrefix={tPrefix}
               onChange={(nextModel) => onChange(models.map((m, i) => (i === idx ? nextModel : m)))}
               onDelete={() => onChange(models.filter((_, i) => i !== idx))}
@@ -96,23 +93,15 @@ interface ProviderEntryOption {
   kindLabelKey: string;
 }
 
-function useProviderEntryOptions(): { options: ProviderEntryOption[]; loading: boolean } {
-  const overview = useQuery({
-    queryKey: ["providers-overview"],
-    queryFn: async (): Promise<Record<string, Entry[]>> => {
-      const lists = await Promise.all(ALL_KINDS.map((kind) => apiKeyProviders.getList<Entry>(kind.id)));
-      return Object.fromEntries(ALL_KINDS.map((kind, i) => [kind.id, lists[i]])) as Record<string, Entry[]>;
-    },
-    staleTime: 60_000,
-  });
+const ProviderOptionsContext = createContext<ProviderEntryOption[]>([]);
+
+export function PayloadProviderOptions({ apiKeys, children }: { apiKeys: unknown; children: ReactNode }) {
   const options = useMemo(() => {
-    const data = overview.data ?? {};
+    const data = (apiKeys ?? {}) as Record<string, unknown>;
     const seen = new Set<string>();
     const out: ProviderEntryOption[] = [];
     for (const kind of ALL_KINDS) {
-      for (const entry of data[kind.id] ?? []) {
-        const name = typeof entry?.name === "string" ? entry.name.trim() : "";
-        if (!name) continue;
+      for (const name of providerNames(kind.id, data[kind.id])) {
         const key = name.toLowerCase();
         if (seen.has(key)) continue;
         seen.add(key);
@@ -120,24 +109,21 @@ function useProviderEntryOptions(): { options: ProviderEntryOption[]; loading: b
       }
     }
     return out.sort((a, b) => a.name.localeCompare(b.name));
-  }, [overview.data]);
-  return { options, loading: overview.isLoading };
+  }, [apiKeys]);
+  return <ProviderOptionsContext value={options}>{children}</ProviderOptionsContext>;
 }
 
 function ProviderEntryField({
   value,
   onChange,
-  options,
-  loading,
   tPrefix,
 }: {
   value: string;
   onChange: (next: string) => void;
-  options: ProviderEntryOption[];
-  loading: boolean;
   tPrefix: "config.payloadReplace" | "config.payloadRules";
 }) {
   const { t } = useTranslation();
+  const options = useContext(ProviderOptionsContext);
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -150,11 +136,7 @@ function ProviderEntryField({
     });
   }, [options, query, t]);
   const active = filtered.length > 0 ? Math.min(activeIndex, filtered.length - 1) : -1;
-  const emptyText = loading
-    ? t("common.loading")
-    : options.length === 0
-      ? t(`${tPrefix}.providerNoEntries`)
-      : t(`${tPrefix}.providerNoMatches`);
+  const emptyText = options.length === 0 ? t(`${tPrefix}.providerNoEntries`) : t(`${tPrefix}.providerNoMatches`);
 
   const choose = (name: string) => {
     onChange(name);
@@ -283,15 +265,11 @@ function ProviderEntryField({
 
 function ModelRuleRow({
   model,
-  providerOptions,
-  providerOptionsLoading,
   onChange,
   onDelete,
   tPrefix,
 }: {
   model: PayloadModelRuleDraft;
-  providerOptions: ProviderEntryOption[];
-  providerOptionsLoading: boolean;
   onChange: (next: PayloadModelRuleDraft) => void;
   onDelete: () => void;
   tPrefix: "config.payloadReplace" | "config.payloadRules";
@@ -335,8 +313,6 @@ function ModelRuleRow({
           <ProviderEntryField
             value={model.provider}
             onChange={(provider) => onChange({ ...model, provider })}
-            options={providerOptions}
-            loading={providerOptionsLoading}
             tPrefix={tPrefix}
           />
         </div>
@@ -621,17 +597,19 @@ function MatchRowsEditor({
                 </Select>
               ) : row.kind === "null" ? (
                 <Input className="h-7.5 rounded-lg font-mono text-xs text-slate-400" value="null" disabled />
-              ) : (
+              ) : row.kind === "number" ? (
                 <Input
                   className="h-7.5 rounded-lg font-mono text-xs"
                   value={row.text}
-                  placeholder={
-                    row.kind === "number"
-                      ? t(`${tPrefix}.valuePlaceholderNumber`)
-                      : row.kind === "json"
-                        ? t(`${tPrefix}.valuePlaceholderJson`)
-                        : t(`${tPrefix}.valuePlaceholderString`)
-                  }
+                  placeholder={t(`${tPrefix}.valuePlaceholderNumber`)}
+                  onChange={(e) => updateRow(idx, { text: e.target.value })}
+                />
+              ) : (
+                <Textarea
+                  className="min-h-8 resize-y rounded-lg font-mono text-xs"
+                  value={row.text}
+                  placeholder={t(row.kind === "json" ? `${tPrefix}.valuePlaceholderJson` : `${tPrefix}.valuePlaceholderString`)}
+                  spellCheck={false}
                   onChange={(e) => updateRow(idx, { text: e.target.value })}
                 />
               )}

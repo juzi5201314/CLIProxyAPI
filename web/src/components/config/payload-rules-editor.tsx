@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { AlertCircle, ArrowDown, ArrowUp, ChevronRight, Copy, Plus, Replace, Trash2 } from "lucide-react";
@@ -36,6 +36,7 @@ import {
   createDefaultRawRule,
   createEmptyParamRow,
   createEmptyRawParamRow,
+  editPayloadRules,
   isPayloadParamValueInvalid,
   isPayloadRawValueInvalid,
   parsePayloadFilterRules,
@@ -46,7 +47,8 @@ import {
   serializePayloadRawRules,
   validatePayloadFilterRulesDrafts,
   validatePayloadParamsRulesDrafts,
-  validatePayloadRawRulesDrafts,
+  type PayloadEdits,
+  type PayloadRuleEdit,
   type PayloadFilterRuleDraft,
   type PayloadParamRowDraft,
   type PayloadParamValueKind,
@@ -55,10 +57,6 @@ import {
   type PayloadRawRuleDraft,
   type PayloadRuleValidationIssue,
 } from "@/components/config/payload-rules-model";
-
-function isPlainObject(value: unknown): value is ConfigDoc {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 type PayloadPolicyTab = "override" | "default" | "filter" | "replace" | "raw";
 
@@ -71,10 +69,7 @@ export function formatPayloadRuleIssue(
   issue: PayloadRuleValidationIssue,
   section: string,
 ): string {
-  const detail = t(`config.payloadRules.errors.${issue.code}`, {
-    item: issue.itemIndex !== undefined ? issue.itemIndex + 1 : undefined,
-    field: issue.field,
-  });
+  const detail = formatIssueDetail(t, issue);
   return t("config.payloadRules.errors.rulePrefix", {
     section,
     rule: issue.ruleIndex + 1,
@@ -90,98 +85,61 @@ function formatIssueDetail(t: TFunction, issue: PayloadRuleValidationIssue): str
 }
 
 /** Validate the persisted payload object before sending PATCH/PUT to the server. */
-export function validatePayloadConfigWire(t: TFunction, rawPayload: unknown): string | null {
-  if (!isPlainObject(rawPayload)) return null;
-
-  const groups: Array<{ key: string; kind: "params" | "raw" | "filter" }> = [
-    { key: "override", kind: "params" },
-    { key: "default", kind: "params" },
-    { key: "override-raw", kind: "raw" },
-    { key: "default-raw", kind: "raw" },
-    { key: "filter", kind: "filter" },
-  ];
-
-  for (const group of groups) {
-    const raw = rawPayload[group.key];
-    if (raw === undefined || raw === null) continue;
-    if (!Array.isArray(raw)) {
-      return t("config.payloadRules.errors.rule_invalid_shape", { section: group.key });
-    }
-    if (group.kind === "filter") {
-      const issue = validatePayloadFilterRulesDrafts(parsePayloadFilterRules(raw))[0];
-      if (issue) return formatPayloadRuleIssue(t, issue, group.key);
-    } else if (group.kind === "raw") {
-      const issue = validatePayloadRawRulesDrafts(parsePayloadRawRules(raw))[0];
-      if (issue) return formatPayloadRuleIssue(t, issue, group.key);
-    } else {
-      const issue = validatePayloadParamsRulesDrafts(parsePayloadParamsRules(raw))[0];
-      if (issue) return formatPayloadRuleIssue(t, issue, group.key);
-    }
+export function validatePayloadConfigWire(t: TFunction, payload: ConfigDoc): string | null {
+  for (const key of ERROR_KEYS) {
+    if (key === "replace") continue;
+    const raw = payload[key];
+    if (raw == null) continue;
+    if (!Array.isArray(raw)) return t("config.payloadRules.errors.rule_invalid_shape", { section: key });
+    const issues = key === "filter"
+      ? validatePayloadFilterRulesDrafts(parsePayloadFilterRules(raw))
+      : validatePayloadParamsRulesDrafts(key.endsWith("-raw") ? parsePayloadRawRules(raw) : parsePayloadParamsRules(raw));
+    if (issues[0]) return formatPayloadRuleIssue(t, issues[0], key);
   }
-
-  const replaceIssue = validatePayloadReplaceWire(rawPayload.replace)[0];
+  const replaceIssue = validatePayloadReplaceWire(payload.replace)[0];
   if (replaceIssue) return formatPayloadReplaceIssue(t, replaceIssue);
   return null;
 }
 
 // ---------------------------------------------------------------- Top-level editor
 
+export function payloadEditError(t: TFunction, edits?: PayloadEdits): string | null {
+  if (!edits) return null;
+  for (const key of ERROR_KEYS) {
+    if (key === "replace") {
+      const issue = edits.replace?.issues[0];
+      if (issue) return formatPayloadReplaceIssue(t, issue);
+    } else {
+      const issue = edits[key]?.issues[0];
+      if (issue) return formatPayloadRuleIssue(t, issue, key);
+    }
+  }
+  return null;
+}
+
 export function PayloadConfigEditor({
-  value,
+  value: payload,
+  edits = {},
   onChange,
-  onValidationChange,
 }: {
-  value: unknown;
-  onChange: (next: ConfigDoc) => void;
-  onValidationChange?: (firstError: string | null) => void;
+  value: ConfigDoc;
+  edits?: PayloadEdits;
+  onChange: (next: ConfigDoc, edits: PayloadEdits) => void;
 }) {
   const { t } = useTranslation();
-  const payload = useMemo<ConfigDoc>(() => (isPlainObject(value) ? value : {}), [value]);
   const [policy, setPolicy] = useState<PayloadPolicyTab>("override");
-  const [errors, setErrors] = useState<Record<string, string | null>>({});
 
-  const reportError = useCallback((key: string, error: string | null) => {
-    setErrors((prev) => (prev[key] === error ? prev : { ...prev, [key]: error }));
-  }, []);
+  function updateKey<K extends keyof PayloadEdits>(key: K, edit: NonNullable<PayloadEdits[K]>) {
+    const next = { ...payload };
+    if (!edit.issues.length) {
+      if (edit.wire === undefined) delete next[key];
+      else next[key] = edit.wire;
+    }
+    onChange(next, { ...edits, [key]: edit });
+  }
 
-  const reportOverride = useCallback((error: string | null) => reportError("override", error), [reportError]);
-  const reportDefault = useCallback((error: string | null) => reportError("default", error), [reportError]);
-  const reportFilter = useCallback((error: string | null) => reportError("filter", error), [reportError]);
-  const reportReplace = useCallback((error: string | null) => reportError("replace", error), [reportError]);
-  const reportOverrideRaw = useCallback(
-    (error: string | null) => reportError("override-raw", error),
-    [reportError],
-  );
-  const reportDefaultRaw = useCallback(
-    (error: string | null) => reportError("default-raw", error),
-    [reportError],
-  );
-
-  const updateKey = useCallback(
-    (key: string, next: ConfigDoc[] | undefined) => {
-      const copy: ConfigDoc = { ...payload };
-      if (next === undefined) {
-        delete copy[key];
-      } else {
-        copy[key] = next;
-      }
-      onChange(copy);
-    },
-    [payload, onChange],
-  );
-  const firstError = ERROR_KEYS.map((key) => errors[key]).find((value) => Boolean(value)) ?? null;
-
-  const onValidationChangeRef = useRef(onValidationChange);
-  useEffect(() => {
-    onValidationChangeRef.current = onValidationChange;
-  }, [onValidationChange]);
-
-  useEffect(() => {
-    onValidationChangeRef.current?.(firstError);
-  }, [firstError]);
-
-  const countOf = (key: string): number => {
-    const raw = payload[key];
+  const countOf = (key: keyof PayloadEdits): number => {
+    const raw = edits[key]?.rules ?? payload[key];
     return Array.isArray(raw) ? raw.length : 0;
   };
 
@@ -195,9 +153,9 @@ export function PayloadConfigEditor({
 
   const tabHasError = (tab: PayloadPolicyTab): boolean => {
     if (tab === "raw") {
-      return Boolean(errors["override-raw"] || errors["default-raw"]);
+      return Boolean(edits["override-raw"]?.issues.length || edits["default-raw"]?.issues.length);
     }
-    return Boolean(errors[tab]);
+    return Boolean(edits[tab]?.issues.length);
   };
 
   return (
@@ -243,13 +201,13 @@ export function PayloadConfigEditor({
         ))}
       </div>
 
-      {/* Keep every panel mounted so per-rule drafts and validation survive tab switches. */}
+      {/* Keep panel expansion and focus local; the page owns typed edits across navigation. */}
       <div className={cn(policy === "override" ? "block" : "hidden")}>
         <p className="mb-2 text-[11px] leading-relaxed text-slate-400">
           {t("config.payloadRules.policies.override.hint")}
         </p>
         <RuleCollectionEditor<PayloadParamsRuleDraft>
-          section="override"
+          edit={edits.override}
           value={payload.override}
           parse={parsePayloadParamsRules}
           serialize={serializePayloadParamsRules}
@@ -257,7 +215,6 @@ export function PayloadConfigEditor({
           createRule={createDefaultParamsRule}
           cloneRule={clonePayloadParamsRule}
           onChange={(next) => updateKey("override", next)}
-          onValidationChange={reportOverride}
           emptyHint={t("config.payloadRules.emptyHints.override")}
           renderCard={(rule, ctx) => <PayloadParamsRuleCard rule={rule} ctx={ctx} />}
         />
@@ -268,7 +225,7 @@ export function PayloadConfigEditor({
           {t("config.payloadRules.policies.default.hint")}
         </p>
         <RuleCollectionEditor<PayloadParamsRuleDraft>
-          section="default"
+          edit={edits.default}
           value={payload.default}
           parse={parsePayloadParamsRules}
           serialize={serializePayloadParamsRules}
@@ -276,7 +233,6 @@ export function PayloadConfigEditor({
           createRule={createDefaultParamsRule}
           cloneRule={clonePayloadParamsRule}
           onChange={(next) => updateKey("default", next)}
-          onValidationChange={reportDefault}
           emptyHint={t("config.payloadRules.emptyHints.default")}
           renderCard={(rule, ctx) => <PayloadParamsRuleCard rule={rule} ctx={ctx} />}
         />
@@ -287,7 +243,7 @@ export function PayloadConfigEditor({
           {t("config.payloadRules.policies.filter.hint")}
         </p>
         <RuleCollectionEditor<PayloadFilterRuleDraft>
-          section="filter"
+          edit={edits.filter}
           value={payload.filter}
           parse={parsePayloadFilterRules}
           serialize={serializePayloadFilterRules}
@@ -295,7 +251,6 @@ export function PayloadConfigEditor({
           createRule={createDefaultFilterRule}
           cloneRule={clonePayloadFilterRule}
           onChange={(next) => updateKey("filter", next)}
-          onValidationChange={reportFilter}
           emptyHint={t("config.payloadRules.emptyHints.filter")}
           renderCard={(rule, ctx) => <PayloadFilterRuleCard rule={rule} ctx={ctx} />}
         />
@@ -308,7 +263,7 @@ export function PayloadConfigEditor({
         <PayloadReplaceEditor
           value={payload.replace}
           onChange={(next) => updateKey("replace", next)}
-          onValidationChange={reportReplace}
+          edit={edits.replace}
         />
       </div>
 
@@ -327,15 +282,14 @@ export function PayloadConfigEditor({
               </p>
             </div>
             <RuleCollectionEditor<PayloadRawRuleDraft>
-              section="override-raw"
+              edit={edits["override-raw"]}
               value={payload["override-raw"]}
               parse={parsePayloadRawRules}
               serialize={serializePayloadRawRules}
-              validate={validatePayloadRawRulesDrafts}
+              validate={validatePayloadParamsRulesDrafts}
               createRule={createDefaultRawRule}
               cloneRule={clonePayloadRawRule}
               onChange={(next) => updateKey("override-raw", next)}
-              onValidationChange={reportOverrideRaw}
               emptyHint={t("config.payloadRules.emptyHints.overrideRaw")}
               renderCard={(rule, ctx) => <PayloadRawRuleCard rule={rule} ctx={ctx} />}
             />
@@ -350,15 +304,14 @@ export function PayloadConfigEditor({
               </p>
             </div>
             <RuleCollectionEditor<PayloadRawRuleDraft>
-              section="default-raw"
+              edit={edits["default-raw"]}
               value={payload["default-raw"]}
               parse={parsePayloadRawRules}
               serialize={serializePayloadRawRules}
-              validate={validatePayloadRawRulesDrafts}
+              validate={validatePayloadParamsRulesDrafts}
               createRule={createDefaultRawRule}
               cloneRule={clonePayloadRawRule}
               onChange={(next) => updateKey("default-raw", next)}
-              onValidationChange={reportDefaultRaw}
               emptyHint={t("config.payloadRules.emptyHints.defaultRaw")}
               renderCard={(rule, ctx) => <PayloadRawRuleCard rule={rule} ctx={ctx} />}
             />
@@ -385,7 +338,7 @@ type RuleCollectionContext<T> = {
 };
 
 function RuleCollectionEditor<T extends { id: string }>({
-  section,
+  edit,
   value,
   parse,
   serialize,
@@ -393,42 +346,25 @@ function RuleCollectionEditor<T extends { id: string }>({
   createRule,
   cloneRule,
   onChange,
-  onValidationChange,
   emptyHint,
   renderCard,
 }: {
-  section: string;
+  edit?: PayloadRuleEdit<T>;
   value: unknown;
   parse: (raw: unknown) => T[];
   serialize: (rules: T[]) => ConfigDoc[] | undefined;
   validate: (rules: T[]) => PayloadRuleValidationIssue[];
   createRule: () => T;
   cloneRule: (rule: T) => T;
-  onChange: (next: ConfigDoc[] | undefined) => void;
-  onValidationChange?: (firstError: string | null) => void;
+  onChange: (next: PayloadRuleEdit<T>) => void;
   emptyHint: string;
   renderCard: (rule: T, ctx: RuleCollectionContext<T>) => ReactNode;
 }) {
   const { t } = useTranslation();
-  const [rules, setRules] = useState<T[]>(() => parse(value));
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
-  const lastEmittedSigRef = useRef<string>(JSON.stringify(value ?? null));
-
-  const propSig = JSON.stringify(value ?? null);
-  useEffect(() => {
-    if (propSig === lastEmittedSigRef.current) return;
-    lastEmittedSigRef.current = propSig;
-    setRules(parse(value));
-  }, [propSig, value, parse]);
-
-  const commitRules = (nextRules: T[]) => {
-    setRules(nextRules);
-    const wire = serialize(nextRules);
-    lastEmittedSigRef.current = JSON.stringify(wire ?? null);
-    onChange(wire);
-  };
-
-  const issues = useMemo(() => validate(rules), [rules, validate]);
+  const rules = useMemo(() => edit?.rules ?? parse(value), [edit, parse, value]);
+  const issues = useMemo(() => edit?.issues ?? validate(rules), [edit, rules, validate]);
+  const commitRules = (nextRules: T[]) => onChange(editPayloadRules(nextRules, validate, serialize));
 
   const issuesByRule = useMemo(() => {
     const map = new Map<number, PayloadRuleValidationIssue[]>();
@@ -439,26 +375,6 @@ function RuleCollectionEditor<T extends { id: string }>({
     }
     return map;
   }, [issues]);
-
-  const firstError = useMemo(
-    () => (issues[0] ? formatPayloadRuleIssue(t, issues[0], section) : null),
-    [issues, section, t],
-  );
-
-  const onValidationChangeRef = useRef(onValidationChange);
-  useEffect(() => {
-    onValidationChangeRef.current = onValidationChange;
-  }, [onValidationChange]);
-
-  useEffect(() => {
-    onValidationChangeRef.current?.(firstError);
-  }, [firstError]);
-
-  useEffect(() => {
-    return () => {
-      onValidationChangeRef.current?.(null);
-    };
-  }, []);
 
   const isRuleExpanded = (rule: T, index: number, hasIssues: boolean) => {
     const explicit = expandedIds[rule.id];
@@ -974,14 +890,16 @@ function ParamsRowsEditor({
                     value="null"
                     disabled
                   />
-                ) : row.kind === "json" ? (
+                ) : row.kind === "json" || row.kind === "string" ? (
                   <Textarea
                     className={cn(
-                      "min-h-16 w-full resize-y rounded-lg font-mono text-xs",
+                      "w-full resize-y rounded-lg font-mono text-xs",
+                      row.kind === "json" ? "min-h-16" : "min-h-8",
                       invalidValue && "border-rose-400 focus-visible:ring-rose-500/20",
                     )}
                     value={row.text}
-                    placeholder={t("config.payloadRules.paramValuePlaceholderJson")}
+                    aria-invalid={invalidValue}
+                    placeholder={t(row.kind === "json" ? "config.payloadRules.paramValuePlaceholderJson" : "config.payloadRules.paramValuePlaceholderString")}
                     spellCheck={false}
                     onChange={(e) => updateRow(idx, { text: e.target.value })}
                   />
@@ -992,11 +910,8 @@ function ParamsRowsEditor({
                       invalidValue && "border-rose-400 focus-visible:ring-rose-500/20",
                     )}
                     value={row.text}
-                    placeholder={
-                      row.kind === "number"
-                        ? t("config.payloadRules.paramValuePlaceholderNumber")
-                        : t("config.payloadRules.paramValuePlaceholderString")
-                    }
+                    aria-invalid={invalidValue}
+                    placeholder={t("config.payloadRules.paramValuePlaceholderNumber")}
                     onChange={(e) => updateRow(idx, { text: e.target.value })}
                   />
                 )}

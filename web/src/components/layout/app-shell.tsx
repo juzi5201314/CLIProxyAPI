@@ -51,18 +51,20 @@ function PageTransition({ className }: { className?: string }) {
   const outlet = useOutlet();
   const outletRef = useRef(outlet);
   outletRef.current = outlet;
-  const [displayed, setDisplayed] = useState(() => ({ key: location.key, outlet }));
+  // Config tabs share unsaved drafts across search parameter changes.
+  const pageKey = location.pathname === "/config" ? location.pathname : location.key;
+  const [displayed, setDisplayed] = useState(() => ({ key: pageKey, outlet }));
   const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
-    if (location.key === displayed.key) return;
+    if (pageKey === displayed.key) return;
     setLeaving(true);
     const timer = window.setTimeout(() => {
-      setDisplayed({ key: location.key, outlet: outletRef.current });
+      setDisplayed({ key: pageKey, outlet: outletRef.current });
       setLeaving(false);
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [location.key, displayed.key]);
+  }, [pageKey, displayed.key]);
 
   return (
     <div
