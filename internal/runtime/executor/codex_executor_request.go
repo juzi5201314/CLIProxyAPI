@@ -201,13 +201,8 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 		return nil, nil, errMarker
 	}
 	wireBody := rawJSON
-	explicitCompression := ""
-	if auth != nil {
-		explicitCompression = auth.RequestCompressionMode()
-	}
-	if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil &&
-		explicitCompression != cliproxyauth.RequestCompressionNone &&
-		explicitCompression != cliproxyauth.RequestCompressionGzip &&
+	// An explicit mode belongs to the shared HTTP transport, including its auto cache and retries.
+	if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil && auth.RequestCompressionMode() == "" &&
 		!codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(ctx, auth, headers) &&
 		len(rawJSON) >= e.cfg.Codex.RequestCompressionMinBytes() {
 		parsedURL, errParse := neturl.Parse(url)
@@ -325,9 +320,12 @@ func decodeCodexUpstreamResponse(resp *http.Response) error {
 }
 
 // doCodexRequest retries a rejected zstd body once without rerunning payload rules.
-func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte, prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
+func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte, reporter *helps.UsageReporter, prepareHeaders func(*http.Request), responseReady func(*http.Response)) (*http.Response, error) {
 	alignCodexContentEncoding(req)
 	compressed := req.Header.Get("Content-Encoding") == "zstd"
+	if compressed {
+		reporter.SetRequestUncompressedBytes(int64(len(upstreamBody)))
+	}
 	resp, errDo := client.Do(req)
 	if errDo != nil {
 		return nil, errDo

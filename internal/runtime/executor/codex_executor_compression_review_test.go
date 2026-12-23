@@ -13,6 +13,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 func TestCodexImageCompressionRejectedFallback(t *testing.T) {
@@ -42,6 +43,10 @@ func TestCodexImageCompressionRejectedFallback(t *testing.T) {
 						if !direct && !bytes.Equal(wire, firstPlain) {
 							t.Error("retry changed the final business payload")
 						}
+						tier := ojson.GetBytes(wire, "service_tier")
+						if (direct && tier.Exists()) || (!direct && tier.String() != "priority") {
+							t.Errorf("unexpected service_tier %s for %s", tier.Raw, req.URL.Path)
+						}
 						if got := ojson.GetBytes(wire, "audit").Raw; got != `["once"]` {
 							t.Errorf("payload rules must run exactly once: audit=%s", got)
 						}
@@ -58,7 +63,7 @@ func TestCodexImageCompressionRejectedFallback(t *testing.T) {
 					})
 					ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", transport)
 					cfg := codexCompressionConfig()
-					cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "*"}}, Params: map[string]any{"audit.-1": "once"}}}
+					cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "*", Provider: "image-provider"}}, Params: map[string]any{"audit.-1": "once"}}}
 					executor := NewCodexExecutor(cfg)
 					model := "custom-image"
 					if direct {
@@ -68,7 +73,7 @@ func TestCodexImageCompressionRejectedFallback(t *testing.T) {
 					opts := codexOpenAIImageTestOptions(codexImagesGenerationsPath, stream)
 					auth := codexCompressionAuth()
 					// Custom headers must not relabel the plaintext fallback or direct body.
-					auth.Attributes = map[string]string{"header:Content-Encoding": "zstd"}
+					auth.Attributes = map[string]string{"header:Content-Encoding": "zstd", "provider_name": "image-provider", "service_tier": "fast"}
 					var output []byte
 					if stream {
 						result, errStream := executor.ExecuteStream(ctx, auth, req, opts)
@@ -101,6 +106,29 @@ func TestCodexImageCompressionRejectedFallback(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestCodexImageCompressionRecordsOriginalBytes(t *testing.T) {
+	capture := &multiProviderUsageCapture{alias: t.Name(), records: make(chan coreusage.Record, 4)}
+	coreusage.RegisterNamedPlugin(t.Name(), capture)
+	t.Cleanup(func() { coreusage.RegisterNamedPlugin(t.Name(), multiProviderNoopUsagePlugin{}) })
+	var rawBytes, wireBytes int64
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		rawBytes = int64(len(readCompressedRequest(t, req)))
+		wireBytes = req.ContentLength
+		output := `data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"AA==","output_format":"png"}],"usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}}` + "\n\n"
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(output))}, nil
+	})
+	ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", transport)
+	ctx = coreusage.WithRequestedModelAlias(ctx, capture.alias)
+	req := cliproxyexecutor.Request{Model: "custom-image", Payload: []byte(`{"model":"custom-image","prompt":"` + strings.Repeat("a compressible cat ", 400) + `"}`)}
+	_, err := NewCodexExecutor(codexCompressionConfig()).Execute(ctx, codexCompressionAuth(), req, codexOpenAIImageTestOptions(codexImagesGenerationsPath, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if timing := capture.await(t).Timing; timing == nil || timing.RequestCompression != "zstd" || timing.RequestUncompressedBytes != rawBytes || timing.RequestBytes != wireBytes {
+		t.Fatalf("image timing = %+v, want zstd raw=%d wire=%d", timing, rawBytes, wireBytes)
 	}
 }
 

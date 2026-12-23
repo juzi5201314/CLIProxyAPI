@@ -85,7 +85,7 @@ func TestCodexUpstreamCompression_EligibleCompressed(t *testing.T) {
 }
 
 func TestCodexUpstreamCompression_Gates(t *testing.T) {
-	for _, name := range []string{"disabled", "nil-config", "api-key", "siwc", "custom-url", "wrong-path", "below-min", "nil-auth", "no-size-benefit"} {
+	for _, name := range []string{"disabled", "nil-config", "api-key", "siwc", "custom-url", "wrong-path", "below-min", "nil-auth", "no-size-benefit", "auto", "zstd", "gzip", "none"} {
 		t.Run(name, func(t *testing.T) {
 			cfg, auth := codexCompressionConfig(), codexCompressionAuth()
 			target, payload := "https://chatgpt.com/backend-api/codex/responses", codexCompressionPayload()
@@ -96,6 +96,8 @@ func TestCodexUpstreamCompression_Gates(t *testing.T) {
 				cfg = nil
 			case "api-key":
 				auth.Attributes = map[string]string{"api_key": "test"}
+			case "auto", "zstd", "gzip", "none":
+				auth.Metadata[cliproxyauth.AttributeRequestCompression] = name
 			case "siwc":
 				auth.Metadata["use_siwc"] = true
 			case "custom-url":
@@ -418,7 +420,7 @@ func TestCodexExecutor_CompressionFallbackRetryLimit(t *testing.T) {
 				}
 				return &http.Response{StatusCode: tt.status, Header: make(http.Header), Body: &codexCompressionCloseBody{Reader: strings.NewReader("rejected"), closed: &closed}}, nil
 			})}
-			resp, errDo := doCodexRequest(client, req, plain, func(request *http.Request) {}, nil)
+			resp, errDo := doCodexRequest(client, req, plain, nil, func(request *http.Request) {}, nil)
 			if errDo != nil {
 				t.Fatal(errDo)
 			}
