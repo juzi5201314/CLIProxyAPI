@@ -1647,6 +1647,18 @@ func (h *OpenAIAPIHandler) collectImagesWithModelAndOriginal(c *gin.Context, ima
 	if len(originalReq) > 0 {
 		cliCtx = handlers.WithOriginalRequest(cliCtx, originalReq)
 	}
+	codexClient := coreauth.IsCodexClientRequest(cliCtx)
+	var imageProxy string
+	if codexClient {
+		if cfg := h.CurrentConfig(); cfg != nil {
+			imageProxy = strings.TrimSpace(cfg.ProxyURL)
+		}
+		cliCtx = coreauth.WithResponseProxyCallback(cliCtx, func(override string) {
+			if override != "" {
+				imageProxy = override
+			}
+		})
+	}
 	cliCtx = handlers.WithFinalizedResponseFormatCallback(cliCtx, func(finalizedFormat string) {
 		responseFormat = finalizedFormat
 	})
@@ -1658,8 +1670,8 @@ func (h *OpenAIAPIHandler) collectImagesWithModelAndOriginal(c *gin.Context, ima
 	if errMsg == nil {
 		var err error
 		switch {
-		case coreauth.IsCodexClientRequest(cliCtx) && normalizeImagesResponseFormat(responseFormat) == "b64_json":
-			resp, err = codexImageResponse(cliCtx, resp, codexImageClient)
+		case codexClient && normalizeImagesResponseFormat(responseFormat) == "b64_json":
+			resp, err = codexImageResponse(cliCtx, resp, newCodexImageClient(imageProxy), routed)
 		case !routed:
 			resp, err = buildImagesAPIResponseFromXAI(resp, responseFormat)
 		}

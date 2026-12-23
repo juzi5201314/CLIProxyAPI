@@ -1557,6 +1557,7 @@ func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxy
 					continue
 				}
 				m.MarkResult(creditsCtx, result)
+				publishResponseProxy(creditsCtx, c.auth)
 				attemptAliasResult := resolveAttemptAliasResult(routing, c.auth, routeModel, upstreamModel, aliasResult)
 				rewriteForceMappedResponse(&resp, attemptAliasResult)
 				return resp, true, nil

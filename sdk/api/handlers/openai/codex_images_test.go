@@ -1,9 +1,11 @@
 package openai
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -122,36 +124,40 @@ func TestCodexImageDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.Referer() != "" || r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" {
-			t.Error("expected an independent image GET without credentials or referrer")
+	server := newImageDownloadProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "img.example.test" && r.Host != "cdn.example.test" {
+			t.Error("image GET did not preserve its original host")
 		}
 		switch r.URL.Path {
 		case "/signed":
 			http.Redirect(w, r, "http://cdn.example.test/image", http.StatusFound)
 		case "/image":
 			_, _ = w.Write(png)
+		case "/private":
+			http.Redirect(w, r, "http://127.0.0.1/image", http.StatusFound)
 		case "/invalid":
 			_, _ = io.WriteString(w, "not an image")
 		default:
 			http.Error(w, "private upstream error", http.StatusForbidden)
 		}
 	}))
-	t.Cleanup(server.Close)
-	proxyURL, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatal(err)
+	client := newCodexImageClient(server.URL)
+	client.Transport.(*imageDownloadTransport).lookupIP = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		switch host {
+		case "img.example.test", "cdn.example.test":
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("1.1.1.1")}, nil
+		default:
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
 	}
-	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, CheckRedirect: codexImageClient.CheckRedirect}
-	t.Cleanup(client.CloseIdleConnections)
-	out, err := codexImageResponse(t.Context(), []byte(`{"data":[{"url":"http://img.example.test/signed?signature=private"}]}`), client)
+	out, err := codexImageResponse(t.Context(), []byte(`{"data":[{"url":"http://img.example.test/signed?signature=private"}]}`), client, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ojson.GetBytes(out, "data.0.b64_json").String() != testImagePNG || ojson.GetBytes(out, "data.0.url").Exists() || ojson.GetBytes(out, "created").Int() <= 0 {
 		t.Fatalf("unexpected image response: %s", out)
 	}
-	for _, path := range []string{"invalid", "denied?signature=private", "image"} {
+	for _, path := range []string{"invalid", "denied?signature=private", "private", "image"} {
 		_, _, errGet := codexImageBase64(t.Context(), client, "http://img.example.test/"+path, int64(len(png)-1))
 		if errGet == nil || strings.Contains(errGet.Error(), "private") {
 			t.Errorf("%s: expected a sanitized error, got %v", path, errGet)
@@ -173,7 +179,7 @@ func TestCodexImageDestinations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if validImageURL(u) || codexImageClient.CheckRedirect(&http.Request{URL: u}, nil) == nil {
+		if validImageURL(u) || checkImageRedirect(&http.Request{URL: u}, nil) == nil {
 			t.Errorf("accepted disallowed URL %s", raw)
 		}
 	}

@@ -4,56 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpfetch"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 // Limit the combined binary size of images materialized from URLs in one response.
 const maxCodexImageBytes = 64 << 20
-
-// Image URLs come from the upstream. Use a direct, credential-free transport and
-// check the actual destination of every connection, including redirects.
-var codexImageClient = &http.Client{
-	Transport: &http.Transport{
-		DialContext:       (&net.Dialer{Control: checkImageDestination}).DialContext,
-		DisableKeepAlives: true,
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || !validImageURL(req.URL) {
-			return errors.New("invalid image redirect")
-		}
-		req.Header.Del("Referer")
-		return nil
-	},
-}
-
-func checkImageDestination(_, address string, _ syscall.RawConn) error {
-	target, err := netip.ParseAddrPort(address)
-	if err != nil || !util.IsPublicProxyTarget(target.Addr().Unmap()) {
-		return errors.New("image address is not public")
-	}
-	return nil
-}
-
-func validImageURL(u *url.URL) bool {
-	if u.Hostname() == "" || u.User != nil {
-		return false
-	}
-	port := u.Port()
-	return (u.Scheme == "https" && (port == "" || port == "443")) ||
-		(u.Scheme == "http" && (port == "" || port == "80"))
-}
 
 func codexImageBase64(ctx context.Context, client httpfetch.Doer, rawURL string, remaining int64) (string, int64, error) {
 	if remaining <= 0 {
@@ -87,7 +50,7 @@ func codexImageBase64(ctx context.Context, client httpfetch.Doer, rawURL string,
 }
 
 // Codex requires b64_json on every item even though it omits response_format.
-func codexImageResponse(ctx context.Context, payload []byte, client httpfetch.Doer) ([]byte, error) {
+func codexImageResponse(ctx context.Context, payload []byte, client httpfetch.Doer, routed bool) ([]byte, error) {
 	data := ojson.GetBytesNoCopy(payload, "data")
 	items := data.Array()
 	if !data.IsArray() || len(items) == 0 {
@@ -95,18 +58,33 @@ func codexImageResponse(ctx context.Context, payload []byte, client httpfetch.Do
 	}
 	doc := ojson.NewDoc(payload)
 	remaining := int64(maxCodexImageBytes)
+	kept := 0
 	for i, item := range items {
-		if b64 := item.Get("b64_json"); b64.Type == ojson.String && strings.TrimSpace(b64.String()) != "" {
-			continue
+		b64 := item.Get("b64_json")
+		hasBase64 := b64.Type == ojson.String && strings.TrimSpace(b64.String()) != ""
+		imageURL := item.Get("url")
+		path := "data." + strconv.Itoa(kept)
+		if !hasBase64 {
+			rawURL := strings.TrimSpace(imageURL.String())
+			// The xAI/compat response adapter skips empty entries in a partial batch.
+			if !routed && rawURL == "" {
+				_ = doc.Delete(path)
+				continue
+			}
+			encoded, size, err := codexImageBase64(ctx, client, rawURL, remaining)
+			if err != nil {
+				return nil, fmt.Errorf("upstream image data[%d]: %w", i, err)
+			}
+			remaining -= size
+			_ = doc.Set(path+".b64_json", encoded)
 		}
-		encoded, size, err := codexImageBase64(ctx, client, strings.TrimSpace(item.Get("url").String()), remaining)
-		if err != nil {
-			return nil, fmt.Errorf("upstream image data[%d]: %w", i, err)
+		if imageURL.Exists() {
+			_ = doc.Delete(path + ".url")
 		}
-		remaining -= size
-		path := "data." + strconv.Itoa(i)
-		_ = doc.Delete(path + ".url")
-		_ = doc.Set(path+".b64_json", encoded)
+		kept++
+	}
+	if kept == 0 {
+		return nil, errors.New("upstream did not return image output")
 	}
 	if created := ojson.GetBytesNoCopy(payload, "created"); created.Type != ojson.Number || created.Int() < 0 {
 		_ = doc.Set("created", time.Now().Unix())

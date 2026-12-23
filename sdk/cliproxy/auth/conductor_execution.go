@@ -1110,6 +1110,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					continue
 				}
 				m.MarkResult(execCtx, result)
+				publishResponseProxy(execCtx, auth)
 				attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 				rewriteForceMappedResponse(&resp, attemptAliasResult)
 				return resp, true, nil
@@ -2278,6 +2279,30 @@ func isFreeCodexAuth(auth *Auth) bool {
 		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(auth.Attributes["plan_type"]), "free")
+}
+
+type responseProxyCallbackKey struct{}
+
+// WithResponseProxyCallback reports the proxy override of the successful non-streaming
+// execution. A Home credential may never be available for a subsequent lookup by ID.
+// A nil callback suppresses a parent execution's observer.
+func WithResponseProxyCallback(ctx context.Context, callback func(string)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, responseProxyCallbackKey{}, callback)
+}
+
+func publishResponseProxy(ctx context.Context, auth *Auth) {
+	callback, _ := ctx.Value(responseProxyCallbackKey{}).(func(string))
+	if callback == nil {
+		return
+	}
+	override := cliproxyexecutor.RequestProxyURL(ctx)
+	if override == "" {
+		override = strings.TrimSpace(auth.ProxyURL)
+	}
+	callback(override)
 }
 
 func publishSelectedAuthMetadata(meta map[string]any, auth *Auth) {

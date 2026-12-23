@@ -22,6 +22,12 @@ func TestInternalModelExecutionIsolatesDelivery(t *testing.T) {
 			defer cancel()
 			outer, finish := usage.WithStreamDelivery(parent)
 			defer finish(context.Canceled)
+			outer = coreauth.WithResponseProxyCallback(outer, func(string) {
+				t.Error("internal execution changed the outer image proxy")
+			})
+			outer = WithFinalizedResponseFormatCallback(outer, func(string) {
+				t.Error("internal execution changed the outer image response format")
+			})
 			seen := make(chan context.Context, 1)
 			executor := &modelExecutionCaptureExecutor{
 				execute: func(ctx context.Context, _ *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
@@ -51,6 +57,9 @@ func TestInternalModelExecutionIsolatesDelivery(t *testing.T) {
 				}
 			}
 			ctx := <-seen
+			if _, opts := executor.captured(); opts.Metadata[coreexecutor.FinalizedResponseFormatCallbackMetadataKey] != nil {
+				t.Error("internal execution inherited the outer image response format callback")
+			}
 			if usage.StreamDeliveryTracked(ctx) {
 				t.Fatal("internal execution inherited HTTP acknowledgment")
 			}
