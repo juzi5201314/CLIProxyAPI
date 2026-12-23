@@ -155,3 +155,21 @@ func TestPayloadProviderFinalizerPassesAuth(t *testing.T) {
 		t.Fatalf("finalizer applied mismatched provider rule: %s", outSkipped)
 	}
 }
+
+func TestPayloadProviderRulesRetainExplicitMediaServiceTier(t *testing.T) {
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"compat_name": "images", "service_tier": "priority"}}
+	cfg := &config.Config{Payload: config.PayloadConfig{Default: []config.PayloadRule{{
+		Models: []config.PayloadModelRule{{Name: "*", Provider: "images"}},
+		Params: map[string]any{"service_tier": "from-rule"},
+	}}}}
+	for body, want := range map[string]string{
+		`{"model":"image"}`: "from-rule",
+		`{"model":"image","service_tier":"from-client"}`: "from-client",
+	} {
+		req := cliproxyexecutor.Request{Model: "image", Payload: []byte(body)}
+		out, _, err := ApplyMediaPayloadConfig(cfg, "openai", "image", "openai", req.Payload, "application/json", req, cliproxyexecutor.Options{}, auth)
+		if err != nil || ojson.GetBytes(out, "service_tier").String() != want {
+			t.Errorf("media payload %s: got %s, err=%v, want service_tier=%q", body, out, err, want)
+		}
+	}
+}

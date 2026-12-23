@@ -683,8 +683,8 @@ func (a *executorAdapter) prepareExecutorCall(auth *coreauth.Auth, req coreexecu
 			if inputFormat == sdktranslator.FormatAntigravity {
 				root = "request"
 			}
-			finalize := helps.NewPayloadFinalizer(cfg, a.provider, baseModel, inputFormat.String(), root, originalTranslated, req, finalizeOpts, auth)
-			helps.FinalizePayloadDoc(helps.WithPayloadFinalizer(context.Background(), finalize), doc)
+			// Plugin input formats do not guarantee a generation endpoint or service_tier support.
+			helps.NewPayloadFinalizerWithoutServiceTier(cfg, a.provider, baseModel, inputFormat.String(), root, originalTranslated, req, finalizeOpts, auth).FinalizeDoc(doc)
 		}
 	}
 	if doc.Len() > 0 {

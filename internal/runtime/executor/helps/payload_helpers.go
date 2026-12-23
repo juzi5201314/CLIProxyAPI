@@ -52,7 +52,7 @@ func ApplyPayloadConfigWithRequestDoc(cfg *config.Config, model, protocol, fromP
 
 // ApplyPayloadConfigWithRequestAndAuthDoc applies credential-level overrides and payload config in place on doc.
 func ApplyPayloadConfigWithRequestAndAuthDoc(cfg *config.Config, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, auth *cliproxyauth.Auth) {
-	_, _ = applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth)
+	ApplyPayloadConfigWithTrackedPathsAndAuthDoc(cfg, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth)
 }
 
 // ApplyPayloadConfigWithRequestForExecutor applies payload config with explicit target executor context.
@@ -85,7 +85,7 @@ func ApplyPayloadConfigWithTrackedPathsDoc(cfg *config.Config, model, protocol, 
 
 // ApplyPayloadConfigWithTrackedPathsAndAuthDoc applies credential-level overrides and payload config in place on doc.
 func ApplyPayloadConfigWithTrackedPathsAndAuthDoc(cfg *config.Config, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel string, requestPath string, headers http.Header, auth *cliproxyauth.Auth, trackedPaths ...string) map[string]bool {
-	touched, _ := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, trackedPaths...)
+	touched, _ := applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, "", model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, auth, true, trackedPaths...)
 	return touched
 }
 
@@ -112,7 +112,7 @@ func ApplyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, target
 }
 
 func applyPayloadConfigWithTrackedPathsForExecutorDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, trackedPaths ...string) (map[string]bool, bool) {
-	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, trackedPaths...)
+	return applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg, targetExecutor, model, protocol, fromProtocol, root, doc, original, requestedModel, requestPath, headers, nil, false, trackedPaths...)
 }
 
 // ApplyAuthServiceTierDoc applies a credential-level service_tier override (from
@@ -161,7 +161,7 @@ func ApplyAuthServiceTierDoc(doc *ojson.Doc, targetExecutor, protocol, root stri
 	return setPayloadValueIfDifferentDocTracked(doc, path, tier)
 }
 
-func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, trackedPaths ...string) (map[string]bool, bool) {
+func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config, targetExecutor, model, protocol, fromProtocol, root string, doc *ojson.Doc, original []byte, requestedModel, requestPath string, headers http.Header, auth *cliproxyauth.Auth, applyServiceTier bool, trackedPaths ...string) (map[string]bool, bool) {
 	payloadConfigEvaluations.Add(1)
 	touched := make(map[string]bool)
 	if doc == nil || doc.Len() == 0 {
@@ -173,9 +173,11 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 			mutated = true
 		}
 	}
-	tierChanged, authSetServiceTier := ApplyAuthServiceTierDoc(doc, targetExecutor, protocol, root, auth)
-	if tierChanged {
-		mutated = true
+	var authSetServiceTier bool
+	if applyServiceTier {
+		var tierChanged bool
+		tierChanged, authSetServiceTier = ApplyAuthServiceTierDoc(doc, targetExecutor, protocol, root, auth)
+		mutated = mutated || tierChanged
 	}
 	if cfg == nil {
 		return touched, mutated
@@ -203,10 +205,10 @@ func applyPayloadConfigWithTrackedPathsForExecutorAndAuthDoc(cfg *config.Config,
 		}
 	}
 
-	providerName := payloadAuthProviderName(auth)
 	rules := cfg.Payload
 	hasPayloadRules := len(rules.Default) != 0 || len(rules.DefaultRaw) != 0 || len(rules.Override) != 0 || len(rules.OverrideRaw) != 0 || len(rules.Replace) != 0 || len(rules.Filter) != 0
 	if hasPayloadRules {
+		providerName := authProviderName(auth)
 		model = strings.TrimSpace(model)
 		requestedModel = strings.TrimSpace(requestedModel)
 		if model != "" || requestedModel != "" {
@@ -643,7 +645,7 @@ func shouldStripImageGeneration(mode config.DisableImageGenerationMode, requestP
 	}
 }
 
-func payloadAuthProviderName(auth *cliproxyauth.Auth) string {
+func authProviderName(auth *cliproxyauth.Auth) string {
 	if auth == nil || auth.Attributes == nil {
 		return ""
 	}

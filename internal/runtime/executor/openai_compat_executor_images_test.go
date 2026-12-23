@@ -335,6 +335,12 @@ func TestOpenAICompatMultipartImageEditExtractsRequestedImageDetails(t *testing.
 						t.Errorf("remove multipart form: %v", errRemove)
 					}
 				}()
+				if got := r.FormValue("prompt"); got != "provider prompt" {
+					t.Errorf("configured prompt = %q", got)
+				}
+				if _, present := r.MultipartForm.Value["service_tier"]; present {
+					t.Error("image edit received credential service_tier")
+				}
 				if stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					if _, errWrite := fmt.Fprint(w, `data: {"type":"image_edit.completed","b64_json":"AA==","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}`+"\n\n"); errWrite != nil {
@@ -356,10 +362,14 @@ func TestOpenAICompatMultipartImageEditExtractsRequestedImageDetails(t *testing.
 				coreusage.RegisterNamedPlugin(t.Name(), multiProviderNoopUsagePlugin{})
 			})
 			ctx := coreusage.WithRequestedModelAlias(context.Background(), alias)
-			exec := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
+			cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{
+				Models: []config.PayloadModelRule{{Name: "*", Provider: "image-provider"}},
+				Params: map[string]any{"prompt": "provider prompt"},
+			}}}}
+			exec := NewOpenAICompatExecutor("openai-compatibility", cfg)
 			auth := &cliproxyauth.Auth{
 				Provider:   "openai-compatibility",
-				Attributes: map[string]string{"base_url": server.URL, "api_key": "test"},
+				Attributes: map[string]string{"base_url": server.URL, "api_key": "test", "compat_name": "image-provider", "service_tier": "priority"},
 			}
 			req := cliproxyexecutor.Request{Model: "gpt-image-2", Payload: body.Bytes()}
 			opts := cliproxyexecutor.Options{
