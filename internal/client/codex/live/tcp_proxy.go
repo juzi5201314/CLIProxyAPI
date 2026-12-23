@@ -15,6 +15,7 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/sdp/v3"
 	"github.com/pion/stun/v3"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/proxy"
 )
@@ -26,38 +27,6 @@ const (
 	maxInitialSTUNFrameSize    = 4096
 	stunMessageHeaderSize      = 20
 )
-
-var nonRoutableProxyTargetPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("10.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("127.0.0.0/8"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("192.168.0.0/16"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("224.0.0.0/4"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/96"),
-	netip.MustParsePrefix("::ffff:0:0:0/96"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("2001::/23"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("3fff::/20"),
-	netip.MustParsePrefix("5f00::/16"),
-	netip.MustParsePrefix("fc00::/7"),
-	netip.MustParsePrefix("fe80::/10"),
-	netip.MustParsePrefix("fec0::/10"),
-	netip.MustParsePrefix("ff00::/8"),
-}
 
 type iceCredentials struct {
 	ufrag    string
@@ -205,7 +174,7 @@ func proxiedTCPCandidatePlan(rawCandidate string) (tcpCandidatePlan, bool, error
 		return tcpCandidatePlan{}, false, errors.New("upstream WebRTC TCP proxy candidate address must be an IP")
 	}
 	address = address.Unmap()
-	if !isPublicProxyTarget(address) {
+	if !util.IsPublicProxyTarget(address) {
 		return tcpCandidatePlan{}, false, errors.New("upstream WebRTC TCP proxy candidate address must be globally routable")
 	}
 	fields := strings.Fields(trimmed)
@@ -216,19 +185,6 @@ func proxiedTCPCandidatePlan(rawCandidate string) (tcpCandidatePlan, bool, error
 		fields: fields,
 		target: netip.AddrPortFrom(address, uint16(candidate.Port())),
 	}, true, nil
-}
-
-func isPublicProxyTarget(address netip.Addr) bool {
-	if !address.IsValid() || !address.IsGlobalUnicast() || address.IsUnspecified() || address.IsLoopback() ||
-		address.IsPrivate() || address.IsLinkLocalUnicast() || address.IsLinkLocalMulticast() || address.IsMulticast() {
-		return false
-	}
-	for _, prefix := range nonRoutableProxyTargetPrefixes {
-		if prefix.Contains(address) {
-			return false
-		}
-	}
-	return true
 }
 
 func bundledICECredentials(description *sdp.SessionDescription) (iceCredentials, error) {
@@ -287,7 +243,7 @@ func closeCandidateTunnels(tunnels []*tcpCandidateTunnel) error {
 }
 
 func newTCPCandidateTunnel(target netip.AddrPort, dialer proxy.ContextDialer, expectedUser, remotePassword string) (*tcpCandidateTunnel, error) {
-	if !isPublicProxyTarget(target.Addr()) || target.Port() != 443 {
+	if !util.IsPublicProxyTarget(target.Addr()) || target.Port() != 443 {
 		return nil, errors.New("Codex live TCP proxy target is not allowed")
 	}
 	if dialer == nil || strings.TrimSpace(expectedUser) == "" || strings.TrimSpace(remotePassword) == "" {

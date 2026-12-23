@@ -22,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -826,7 +827,7 @@ func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 
 	if isCodexImagesToolModel(imageModel) {
 		imageReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
-		h.handleRoutedImages(c, imageReq, imageModel, stream)
+		h.handleRoutedImages(c, imageReq, imageModel, responseFormat, stream)
 		return
 	}
 	if isXAIImagesModel(imageModel) {
@@ -985,7 +986,7 @@ func (h *OpenAIAPIHandler) imagesEditsFromMultipart(c *gin.Context) {
 			return
 		}
 		c.Request.Header.Set("Content-Type", contentType)
-		h.handleRoutedImages(c, imageReq, imageModel, stream)
+		h.handleRoutedImages(c, imageReq, imageModel, responseFormat, stream)
 		return
 	}
 	if isXAIImagesModel(imageModel) {
@@ -1120,7 +1121,7 @@ func (h *OpenAIAPIHandler) imagesEditsFromJSON(c *gin.Context) {
 
 	if isCodexImagesToolModel(imageModel) {
 		imageReq := buildOpenAICompatImagesJSONRequest(rawJSON, imageModel, stream)
-		h.handleRoutedImages(c, imageReq, imageModel, stream)
+		h.handleRoutedImages(c, imageReq, imageModel, responseFormat, stream)
 		return
 	}
 	if isXAIImagesModel(imageModel) {
@@ -1339,37 +1340,12 @@ func (h *OpenAIAPIHandler) handleOpenAICompatImages(c *gin.Context, compatReq []
 	h.collectImagesWithModel(c, compatReq, imageModel, responseFormat)
 }
 
-func (h *OpenAIAPIHandler) handleRoutedImages(c *gin.Context, imageReq []byte, imageModel string, stream bool) {
+func (h *OpenAIAPIHandler) handleRoutedImages(c *gin.Context, imageReq []byte, imageModel string, responseFormat string, stream bool) {
 	if stream {
 		h.streamRoutedImages(c, imageReq, imageModel)
 		return
 	}
-	h.collectRoutedImages(c, imageReq, imageModel)
-}
-
-func (h *OpenAIAPIHandler) collectRoutedImages(c *gin.Context, imageReq []byte, imageModel string) {
-	c.Header("Content-Type", "application/json")
-
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
-	cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
-	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
-
-	model := strings.TrimSpace(imageModel)
-	resp, upstreamHeaders, errMsg := h.ExecuteImageWithAuthManager(cliCtx, xaiImagesHandlerType, model, imageReq, "")
-	stopKeepAlive()
-	if errMsg != nil {
-		h.WriteErrorResponse(c, errMsg)
-		if errMsg.Error != nil {
-			cliCancel(errMsg.Error)
-		} else {
-			cliCancel(nil)
-		}
-		return
-	}
-
-	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	_, _ = c.Writer.Write(resp)
-	cliCancel(nil)
+	h.collectImagesWithModel(c, imageReq, imageModel, responseFormat)
 }
 
 func (h *OpenAIAPIHandler) streamRoutedImages(c *gin.Context, imageReq []byte, imageModel string) {
@@ -1664,6 +1640,10 @@ func (h *OpenAIAPIHandler) collectImagesWithModelAndOriginal(c *gin.Context, ima
 	c.Header("Content-Type", "application/json")
 
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	routed := isCodexImagesToolModel(model)
+	if routed {
+		cliCtx = handlers.WithDisallowFreeAuth(cliCtx)
+	}
 	if len(originalReq) > 0 {
 		cliCtx = handlers.WithOriginalRequest(cliCtx, originalReq)
 	}
@@ -1674,6 +1654,19 @@ func (h *OpenAIAPIHandler) collectImagesWithModelAndOriginal(c *gin.Context, ima
 
 	model = strings.TrimSpace(model)
 	resp, upstreamHeaders, errMsg := h.ExecuteImageWithAuthManager(cliCtx, xaiImagesHandlerType, model, imageReq, "")
+	// Convert after execution so a failed download never retries a paid generation.
+	if errMsg == nil {
+		var err error
+		switch {
+		case coreauth.IsCodexClientRequest(cliCtx) && normalizeImagesResponseFormat(responseFormat) == "b64_json":
+			resp, err = codexImageResponse(cliCtx, resp, codexImageClient)
+		case !routed:
+			resp, err = buildImagesAPIResponseFromXAI(resp, responseFormat)
+		}
+		if err != nil {
+			errMsg = &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}
+		}
+	}
 	stopKeepAlive()
 	if errMsg != nil {
 		h.WriteErrorResponse(c, errMsg)
@@ -1685,16 +1678,8 @@ func (h *OpenAIAPIHandler) collectImagesWithModelAndOriginal(c *gin.Context, ima
 		return
 	}
 
-	out, err := buildImagesAPIResponseFromXAI(resp, responseFormat)
-	if err != nil {
-		errMsg := &interfaces.ErrorMessage{StatusCode: http.StatusBadGateway, Error: err}
-		h.WriteErrorResponse(c, errMsg)
-		cliCancel(err)
-		return
-	}
-
 	handlers.WriteUpstreamHeaders(c.Writer.Header(), upstreamHeaders)
-	_, _ = c.Writer.Write(out)
+	_, _ = c.Writer.Write(resp)
 	cliCancel(nil)
 }
 
