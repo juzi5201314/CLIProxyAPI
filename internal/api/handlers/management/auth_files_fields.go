@@ -453,6 +453,25 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 			}
 		} else if rootAuthFileField(fieldPath) == coreauth.AttributeServiceTier {
 			return &authFileFieldPatchError{message: "service_tier does not support nested fields"}
+		} else if fieldPath == coreauth.AttributeRequestCompression {
+			if value == nil {
+				delete(targetAuth.Metadata, coreauth.AttributeRequestCompression)
+			} else {
+				rawMode, okString := value.(string)
+				if !okString {
+					return &authFileFieldPatchError{message: "request_compression must be a string or null"}
+				}
+				trimmed := strings.TrimSpace(rawMode)
+				if trimmed == "" {
+					delete(targetAuth.Metadata, coreauth.AttributeRequestCompression)
+				} else if mode := coreauth.NormalizeRequestCompressionValue(trimmed); mode == "" {
+					return &authFileFieldPatchError{message: "request_compression must be one of auto, zstd, gzip, or none"}
+				} else {
+					targetAuth.Metadata[coreauth.AttributeRequestCompression] = mode
+				}
+			}
+		} else if rootAuthFileField(fieldPath) == coreauth.AttributeRequestCompression {
+			return &authFileFieldPatchError{message: "request_compression does not support nested fields"}
 		} else if fieldPath == "disable_cooling" {
 			if value == nil {
 				delete(targetAuth.Metadata, "disable_cooling")
@@ -893,6 +912,9 @@ func syncAuthFileMetadataFields(auth *coreauth.Auth, touchedRoots map[string]str
 	}
 	if _, ok := touchedRoots[coreauth.AttributeServiceTier]; ok {
 		coreauth.ApplyAuthServiceTierMetadata(auth, auth.Metadata)
+	}
+	if _, ok := touchedRoots[coreauth.AttributeRequestCompression]; ok {
+		coreauth.ApplyAuthRequestCompressionMetadata(auth, auth.Metadata)
 	}
 	if _, ok := touchedRoots["disable_codex_cloaking"]; ok {
 		coreauth.ApplyAuthCodexDisableCloakingMetadata(auth, auth.Metadata)

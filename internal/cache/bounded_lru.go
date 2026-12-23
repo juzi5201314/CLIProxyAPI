@@ -76,6 +76,55 @@ func (cache *BoundedLRU[K, V]) Get(key K) (V, bool) {
 	return zero, false
 }
 
+// Set inserts or updates key with value, moving it to the front and evicting
+// the least recently used entry if capacity is exceeded.
+func (cache *BoundedLRU[K, V]) Set(key K, value V) {
+	cache.mu.Lock()
+	if element, ok := cache.entries[key]; ok {
+		element.Value = boundedLRUEntry[K, V]{key: key, value: value}
+		cache.order.MoveToFront(element)
+		cache.mu.Unlock()
+		return
+	}
+
+	element := cache.order.PushFront(boundedLRUEntry[K, V]{key: key, value: value})
+	cache.entries[key] = element
+
+	var evicted boundedLRUEntry[K, V]
+	didEvict := false
+	if cache.order.Len() > cache.capacity {
+		oldest := cache.order.Back()
+		evicted = oldest.Value.(boundedLRUEntry[K, V])
+		delete(cache.entries, evicted.key)
+		cache.order.Remove(oldest)
+		didEvict = true
+	}
+	cache.mu.Unlock()
+
+	if didEvict && cache.onEvict != nil {
+		cache.onEvict(evicted.key, evicted.value)
+	}
+}
+
+// Purge removes all entries from the cache and invokes onEvict for each evicted item.
+func (cache *BoundedLRU[K, V]) Purge() {
+	cache.mu.Lock()
+	var evicted []boundedLRUEntry[K, V]
+	if cache.onEvict != nil && len(cache.entries) > 0 {
+		evicted = make([]boundedLRUEntry[K, V], 0, len(cache.entries))
+		for e := cache.order.Front(); e != nil; e = e.Next() {
+			evicted = append(evicted, e.Value.(boundedLRUEntry[K, V]))
+		}
+	}
+	cache.entries = make(map[K]*list.Element, cache.capacity)
+	cache.order.Init()
+	cache.mu.Unlock()
+
+	for _, item := range evicted {
+		cache.onEvict(item.key, item.value)
+	}
+}
+
 func (cache *BoundedLRU[K, V]) Delete(key K) bool {
 	cache.mu.Lock()
 	element, ok := cache.entries[key]

@@ -71,6 +71,7 @@ export interface CompatProvider {
   "request-retry"?: number;
   "max-concurrency"?: number;
   "service-tier"?: string;
+  "request-compression"?: string;
   "connection-pool"?: ConnectionPoolConfig;
   "request-scoped-errors"?: unknown[];
   "api-key-entries"?: CompatKeyEntry[];
@@ -352,6 +353,16 @@ export function CompatEditorSheet({
                   <ServiceTierSelect
                     value={draft["service-tier"]}
                     onChange={(value) => patch({ "service-tier": value })}
+                  />
+                }
+              />
+              <SwitchRow
+                label={t("providers.requestCompression")}
+                hint={t("providers.requestCompressionHint")}
+                control={
+                  <RequestCompressionSelect
+                    value={draft["request-compression"]}
+                    onChange={(value) => patch({ "request-compression": value })}
                   />
                 }
               />
@@ -640,6 +651,53 @@ export function ServiceTierSelect({
         <SelectItem value="flex">{t("providers.serviceTierFlex")}</SelectItem>
         <SelectItem value="scale">{t("providers.serviceTierScale")}</SelectItem>
         <SelectItem value="ultrafast">{t("providers.serviceTierUltrafast")}</SelectItem>
+      </SelectContent>
+    </Select>
+  );
+}
+
+export function RequestCompressionSelect({
+  value,
+  onChange,
+  defaultMode = "auto",
+}: {
+  value?: string;
+  onChange: (next: string | undefined) => void;
+  defaultMode?: "auto" | "none";
+}) {
+  const { t } = useTranslation();
+  const normalized = (() => {
+    const raw = (value ?? "").trim().toLowerCase();
+    if (!raw) return defaultMode;
+    if (raw === "auto" || raw === "zstd" || raw === "gzip") return raw;
+    if (raw === "none" || raw === "off" || raw === "disabled" || raw === "false" || raw === "identity") return "none";
+    return defaultMode;
+  })();
+
+  return (
+    <Select
+      value={normalized}
+      onValueChange={(next) => onChange(next === defaultMode ? undefined : next)}
+    >
+      <SelectTrigger className="h-8 w-52 text-xs">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {defaultMode === "auto" ? (
+          <>
+            <SelectItem value="auto">{t("providers.requestCompressionAutoDefault")}</SelectItem>
+            <SelectItem value="zstd">{t("providers.requestCompressionZstd")}</SelectItem>
+            <SelectItem value="gzip">{t("providers.requestCompressionGzip")}</SelectItem>
+            <SelectItem value="none">{t("providers.requestCompressionNone")}</SelectItem>
+          </>
+        ) : (
+          <>
+            <SelectItem value="none">{t("providers.requestCompressionNoneDefault")}</SelectItem>
+            <SelectItem value="auto">{t("providers.requestCompressionAuto")}</SelectItem>
+            <SelectItem value="zstd">{t("providers.requestCompressionZstd")}</SelectItem>
+            <SelectItem value="gzip">{t("providers.requestCompressionGzip")}</SelectItem>
+          </>
+        )}
       </SelectContent>
     </Select>
   );

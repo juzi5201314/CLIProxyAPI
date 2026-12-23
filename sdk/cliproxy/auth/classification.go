@@ -22,6 +22,7 @@ const (
 	AttributePath                   = "path"
 	AttributeProviderConcurrencyKey = "provider_concurrency_key"
 	AttributeProviderMaxConcurrency = "provider_max_concurrency"
+	AttributeRequestCompression     = "request_compression"
 	AttributeRuntimeOnly            = "runtime_only"
 	AttributeServiceTier            = "service_tier"
 	AttributeSource                 = "source"

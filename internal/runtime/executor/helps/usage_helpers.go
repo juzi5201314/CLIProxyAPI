@@ -31,44 +31,45 @@ import (
 )
 
 type UsageReporter struct {
-	requestID            string
-	traceID              string
-	selectionID          string
-	homeSelection        *usage.HomeSelection
-	provider             string
-	providerName         string
-	baseURL              string
-	executorType         string
-	model                string
-	alias                string
-	authID               string
-	authIndex            string
-	authMu               sync.RWMutex
-	accessTokenHash      string
-	requestScopedRules   []internalconfig.RequestScopedErrorRule
-	authType             string
-	apiKey               string
-	accessProvider       string
-	isNativeKey          bool
-	sessionID            string
-	parentSessionID      string
-	source               string
-	reasoning            string
-	serviceTier          string
-	effectiveServiceTier string
-	generate             bool
-	stream               bool
-	inboundStart         time.Time
-	requestedAt          time.Time
-	ttftMu               sync.RWMutex
-	ttft                 time.Duration
-	firstPacketDuration  time.Duration
-	firstPacketSet       bool
-	ttftStart            time.Time
-	firstSendAt          time.Time
-	ttftSet              bool
-	timing               httpTimingTracker
-	once                 sync.Once
+	requestID              string
+	traceID                string
+	selectionID            string
+	homeSelection          *usage.HomeSelection
+	provider               string
+	providerName           string
+	baseURL                string
+	executorType           string
+	model                  string
+	alias                  string
+	authID                 string
+	authIndex              string
+	authMu                 sync.RWMutex
+	accessTokenHash        string
+	requestScopedRules     []internalconfig.RequestScopedErrorRule
+	authType               string
+	apiKey                 string
+	accessProvider         string
+	isNativeKey            bool
+	sessionID              string
+	parentSessionID        string
+	source                 string
+	reasoning              string
+	serviceTier            string
+	effectiveServiceTier   string
+	requestCompressionMode string
+	generate               bool
+	stream                 bool
+	inboundStart           time.Time
+	requestedAt            time.Time
+	ttftMu                 sync.RWMutex
+	ttft                   time.Duration
+	firstPacketDuration    time.Duration
+	firstPacketSet         bool
+	ttftStart              time.Time
+	firstSendAt            time.Time
+	ttftSet                bool
+	timing                 httpTimingTracker
+	once                   sync.Once
 
 	responseModelMu sync.RWMutex
 	// responseModel holds the latest model name reported by the upstream response.
@@ -169,8 +170,18 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		reporter.authIndex = auth.EnsureIndex()
 		reporter.accessTokenHash = authAccessTokenSHA256(auth)
 		reporter.requestScopedRules = cliproxyauth.ResolveRequestScopedErrorRules(auth, cliproxyauth.RequestScopedErrorConfigFromContext(ctx))
+		reporter.requestCompressionMode = auth.RequestCompressionMode()
 	}
 	return reporter
+}
+
+// SetRequestUncompressedBytes records the original uncompressed request body size
+// for executors that pre-compress the HTTP body before handing it to TrackHTTPClient.
+func (r *UsageReporter) SetRequestUncompressedBytes(n int64) {
+	if r == nil || n <= 0 {
+		return
+	}
+	r.timing.setPrecompressedUncompressedBytes(n)
 }
 
 // SetStream records whether the request was executed in streaming mode.
@@ -899,12 +910,17 @@ type usageTTFTRoundTripper struct {
 	packetOnly bool
 }
 
-func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+func (t usageTTFTRoundTripper) executeSingleTrip(req *http.Request) (*http.Response, *httpTripTiming, error) {
 	t.reporter.StartResponseTTFT()
 	tracedReq, trip := t.reporter.timing.beginTrip(req)
 	resp, errRoundTrip := t.base.RoundTrip(tracedReq)
 	t.reporter.timing.finishTrip(trip, errRoundTrip)
+	return resp, trip, errRoundTrip
+}
+
+func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	resp, errRoundTrip := t.roundTripWithRequestCompression(req)
 	if errRoundTrip != nil {
 		return resp, errRoundTrip
 	}

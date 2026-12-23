@@ -21,7 +21,7 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet";
-import { EditorSection, HeadersEditor, ProviderKindSelectorGrid, ServiceTierSelect, SwitchRow } from "./compat-editor";
+import { EditorSection, HeadersEditor, ProviderKindSelectorGrid, RequestCompressionSelect, ServiceTierSelect, SwitchRow } from "./compat-editor";
 import { ConnectionPoolEditor, type ConnectionPoolConfig } from "./connection-pool-editor";
 import { SensitiveRulesEditor, type SensitivePatternRule } from "@/components/config/sensitive-rules-editor";
 import {
@@ -48,7 +48,7 @@ interface BehaviorRow {
   key: string;
   labelKey: string;
   hintKey?: string;
-  type: "switch" | "tri" | "number" | "string" | "service-tier";
+  type: "switch" | "tri" | "number" | "string" | "service-tier" | "request-compression";
   placeholder?: string;
   /** Option labels for tri rows: [follow, on, off]; defaults to generic tri.* keys. */
   optionKeys?: [string, string, string];
@@ -77,7 +77,8 @@ const COOLING_ROW: BehaviorRow = { key: "disable-cooling", labelKey: "cooling", 
 const RETRY_ROW: BehaviorRow = { key: "request-retry", labelKey: "requestRetry", hintKey: "requestRetryHint", type: "number", placeholder: "∞" };
 const MAX_CONCURRENCY_ROW: BehaviorRow = { key: "max-concurrency", labelKey: "maxConcurrency", hintKey: "maxConcurrencyHint", type: "number", placeholder: "∞" };
 const SERVICE_TIER_ROW: BehaviorRow = { key: "service-tier", labelKey: "serviceTier", hintKey: "serviceTierHint", type: "service-tier" };
-const COOLING_RETRY: BehaviorRow[] = [COOLING_ROW, RETRY_ROW, MAX_CONCURRENCY_ROW, SERVICE_TIER_ROW];
+const REQUEST_COMPRESSION_ROW: BehaviorRow = { key: "request-compression", labelKey: "requestCompression", hintKey: "requestCompressionHint", type: "request-compression" };
+const COOLING_RETRY: BehaviorRow[] = [COOLING_ROW, RETRY_ROW, MAX_CONCURRENCY_ROW, SERVICE_TIER_ROW, REQUEST_COMPRESSION_ROW];
 /** Field-availability follows the Go structs: alpha-search is codex-only
  *  (sanitize force-clears it on xai/meta), websockets has no meta executor,
  *  and codex cloaking is consumed by the codex/xai request paths. */
@@ -555,6 +556,20 @@ function BehaviorControl({ row, draft, onPatch }: { row: BehaviorRow; draft: Ent
         hint={hint}
         control={
           <ServiceTierSelect
+            value={typeof raw === "string" ? raw : undefined}
+            onChange={(value) => onPatch(row.key, value)}
+          />
+        }
+      />
+    );
+  }
+  if (row.type === "request-compression") {
+    return (
+      <SwitchRow
+        label={t(`providers.${row.labelKey}`)}
+        hint={hint}
+        control={
+          <RequestCompressionSelect
             value={typeof raw === "string" ? raw : undefined}
             onChange={(value) => onPatch(row.key, value)}
           />

@@ -861,6 +861,10 @@ type ClaudeKey struct {
 	// ServiceTier optionally forces the outbound service_tier for requests routed to this credential.
 	// Omitted or "auto" preserves the downstream client's requested service tier.
 	ServiceTier string `yaml:"service-tier,omitempty" json:"service-tier,omitempty"`
+
+	// RequestCompression controls outbound HTTP request body compression for this credential:
+	// "" / "auto" (default optimistic zstd -> gzip -> none probing), "zstd", "gzip", or "none".
+	RequestCompression string `yaml:"request-compression,omitempty" json:"request-compression,omitempty"`
 }
 
 func (k ClaudeKey) GetName() string { return k.Name }
@@ -985,6 +989,10 @@ type CodexKey struct {
 	// ServiceTier optionally forces the outbound service_tier for requests routed to this credential.
 	// Omitted or "auto" preserves the downstream client's requested service tier.
 	ServiceTier string `yaml:"service-tier,omitempty" json:"service-tier,omitempty"`
+
+	// RequestCompression controls outbound HTTP request body compression for this credential:
+	// "" / "auto" (default optimistic zstd -> gzip -> none probing), "zstd", "gzip", or "none".
+	RequestCompression string `yaml:"request-compression,omitempty" json:"request-compression,omitempty"`
 }
 
 func (k CodexKey) GetName() string { return k.Name }
@@ -1114,6 +1122,10 @@ type GeminiKey struct {
 	// ServiceTier optionally forces the outbound service_tier for requests routed to this credential.
 	// Omitted or "auto" preserves the downstream client's requested service tier.
 	ServiceTier string `yaml:"service-tier,omitempty" json:"service-tier,omitempty"`
+
+	// RequestCompression controls outbound HTTP request body compression for this credential:
+	// "" / "auto" (default optimistic zstd -> gzip -> none probing), "zstd", "gzip", or "none".
+	RequestCompression string `yaml:"request-compression,omitempty" json:"request-compression,omitempty"`
 }
 
 func (k GeminiKey) GetName() string { return k.Name }
@@ -1215,6 +1227,10 @@ type OpenAICompatibility struct {
 	// ServiceTier optionally forces the outbound service_tier for requests routed to this provider.
 	// Omitted or "auto" preserves the downstream client's requested service tier.
 	ServiceTier string `yaml:"service-tier,omitempty" json:"service-tier,omitempty"`
+
+	// RequestCompression controls outbound HTTP request body compression for this provider:
+	// "" / "auto" (default optimistic zstd -> gzip -> none probing), "zstd", "gzip", or "none".
+	RequestCompression string `yaml:"request-compression,omitempty" json:"request-compression,omitempty"`
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.

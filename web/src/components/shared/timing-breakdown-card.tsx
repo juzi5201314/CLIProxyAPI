@@ -147,9 +147,23 @@ export function TimingBreakdownCard({ timing, latencyMs, defaultOpen = false }: 
               </Badge>
             )
           ) : null}
+          {timing.request_compression ? (
+            <Badge
+              variant="outline"
+              className="h-5 border-cyan-500/40 bg-cyan-500/10 px-1.5 font-mono text-[10px] uppercase text-cyan-700 dark:text-cyan-300"
+            >
+              {timing.request_compression}
+            </Badge>
+          ) : null}
           {(timing.request_bytes ?? 0) > 0 ? (
             <Badge variant="outline" className="h-5 px-1.5 font-mono text-[10px]">
-              {t("requestLogs.detail.timing.requestSize", { size: formatBytes(timing.request_bytes) })}
+              {timing.request_compression &&
+              (timing.request_uncompressed_bytes ?? 0) > (timing.request_bytes ?? 0)
+                ? t("requestLogs.detail.timing.requestSizeCompressed", {
+                    size: formatBytes(timing.request_bytes),
+                    raw: formatBytes(timing.request_uncompressed_bytes),
+                  })
+                : t("requestLogs.detail.timing.requestSize", { size: formatBytes(timing.request_bytes) })}
             </Badge>
           ) : null}
           {(timing.round_trips ?? 0) > 1 ? (

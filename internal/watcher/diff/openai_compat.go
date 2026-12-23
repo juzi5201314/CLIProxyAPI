@@ -101,6 +101,11 @@ func describeOpenAICompatibilityUpdate(oldEntry, newEntry config.OpenAICompatibi
 	if openAICompatConnectionPoolChanged(oldEntry, newEntry) {
 		details = append(details, "connection-pool updated")
 	}
+	oldComp := formatRequestCompressionDiffValue(oldEntry.RequestCompression)
+	newComp := formatRequestCompressionDiffValue(newEntry.RequestCompression)
+	if oldComp != newComp {
+		details = append(details, fmt.Sprintf("request-compression %s -> %s", oldComp, newComp))
+	}
 	if len(details) == 0 {
 		return ""
 	}

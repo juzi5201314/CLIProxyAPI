@@ -294,6 +294,24 @@ func NormalizeConfiguredServiceTier(raw string) string {
 	return tier
 }
 
+// NormalizeConfiguredRequestCompression trims and lower-cases an optional provider-level
+// request-compression setting. Empty or "auto" normalizes to "" (the default auto mode).
+// "zstd", "gzip", and "none" (plus aliases "off", "disabled", "false", "identity") are preserved.
+func NormalizeConfiguredRequestCompression(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return ""
+	case "zstd":
+		return "zstd"
+	case "gzip":
+		return "gzip"
+	case "none", "off", "disabled", "false", "identity":
+		return "none"
+	default:
+		return ""
+	}
+}
+
 // SanitizeOpenAICompatibility removes OpenAI-compatibility provider entries that are
 // not actionable, specifically those missing a BaseURL. It trims whitespace before
 // evaluation and preserves the relative order of remaining entries.
@@ -308,6 +326,7 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 		e.Prefix = normalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.ServiceTier = NormalizeConfiguredServiceTier(e.ServiceTier)
+		e.RequestCompression = NormalizeConfiguredRequestCompression(e.RequestCompression)
 		e.Headers = NormalizeHeaders(e.Headers)
 		if e.BaseURL == "" {
 			// Skip providers with no base-url; treated as removed
@@ -369,6 +388,7 @@ func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
 		e.Headers = NormalizeHeaders(e.Headers)
 		e.ExcludedModels, e.Disabled = migrateExcludedAllToDisabled(e.ExcludedModels, e.Disabled)
 		e.ServiceTier = NormalizeConfiguredServiceTier(e.ServiceTier)
+		e.RequestCompression = NormalizeConfiguredRequestCompression(e.RequestCompression)
 		e.AlphaSearch = false
 		e.WebsocketRelay = false
 		out = append(out, e)
@@ -387,6 +407,7 @@ func sanitizeCodexKeyEntries(entries []CodexKey) []CodexKey {
 		e.Prefix = normalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.ServiceTier = NormalizeConfiguredServiceTier(e.ServiceTier)
+		e.RequestCompression = NormalizeConfiguredRequestCompression(e.RequestCompression)
 		e.Headers = NormalizeHeaders(e.Headers)
 		e.ExcludedModels, e.Disabled = migrateExcludedAllToDisabled(e.ExcludedModels, e.Disabled)
 		if e.BaseURL == "" {
@@ -509,6 +530,7 @@ func (cfg *Config) SanitizeClaudeKeys() {
 		entry.Name = strings.TrimSpace(entry.Name)
 		entry.Prefix = normalizeModelPrefix(entry.Prefix)
 		entry.ServiceTier = NormalizeConfiguredServiceTier(entry.ServiceTier)
+		entry.RequestCompression = NormalizeConfiguredRequestCompression(entry.RequestCompression)
 		entry.Headers = NormalizeHeaders(entry.Headers)
 		entry.ExcludedModels, entry.Disabled = migrateExcludedAllToDisabled(entry.ExcludedModels, entry.Disabled)
 		entry.Cloak = NormalizeCloakConfig(entry.Cloak)
@@ -537,6 +559,7 @@ func sanitizeGeminiKeyEntries(entries []GeminiKey) []GeminiKey {
 		entry.Prefix = normalizeModelPrefix(entry.Prefix)
 		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
 		entry.ServiceTier = NormalizeConfiguredServiceTier(entry.ServiceTier)
+		entry.RequestCompression = NormalizeConfiguredRequestCompression(entry.RequestCompression)
 		entry.Headers = NormalizeHeaders(entry.Headers)
 		entry.ExcludedModels, entry.Disabled = migrateExcludedAllToDisabled(entry.ExcludedModels, entry.Disabled)
 		uniqueKey := formatGeminiKeyDedupID(entry)

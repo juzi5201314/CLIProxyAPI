@@ -201,7 +201,13 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 		return nil, nil, errMarker
 	}
 	wireBody := rawJSON
+	explicitCompression := ""
+	if auth != nil {
+		explicitCompression = auth.RequestCompressionMode()
+	}
 	if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil &&
+		explicitCompression != cliproxyauth.RequestCompressionNone &&
+		explicitCompression != cliproxyauth.RequestCompressionGzip &&
 		!codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(ctx, auth, headers) &&
 		len(rawJSON) >= e.cfg.Codex.RequestCompressionMinBytes() {
 		parsedURL, errParse := neturl.Parse(url)

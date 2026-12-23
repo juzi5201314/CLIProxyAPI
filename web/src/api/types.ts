@@ -16,6 +16,8 @@ export interface RequestTimingBreakdown {
   conn_was_idle?: boolean;
   conn_idle_ms?: number;
   request_bytes?: number;
+  request_uncompressed_bytes?: number;
+  request_compression?: string;
   round_trips?: number;
   upstream_transport?: string;
 }
@@ -285,6 +287,7 @@ export interface AuthFileEntry {
   request_retry?: number;
   max_concurrency?: number;
   service_tier?: string;
+  request_compression?: string;
   disable_cooling?: boolean;
   disable_codex_cloaking?: boolean;
   fingerprint_profile?: string;

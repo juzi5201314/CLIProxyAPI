@@ -361,7 +361,7 @@ func TestNewRequestDBRecordResponseTimingBreakdownVisibility(t *testing.T) {
 		RequestID:       "req-timing-7",
 		LatencyMS:       2500,
 		TTFTMS:          800,
-		TimingBreakdown: []byte(`{"cpa_overhead_ms":5,"conn_acquire_ms":150,"server_wait_ms":600}`),
+		TimingBreakdown: []byte(`{"cpa_overhead_ms":5,"conn_acquire_ms":150,"server_wait_ms":600,"request_bytes":384000,"request_uncompressed_bytes":1887436,"request_compression":"zstd"}`),
 	}
 
 	summary := newRequestDBRecordResponseWithProvider(entry, false, resolvedProviderDisplay{})

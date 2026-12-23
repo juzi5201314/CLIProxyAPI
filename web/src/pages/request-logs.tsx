@@ -22,7 +22,7 @@ import { TimeRangeSelect } from "@/components/shared/time-range-select";
 import { requestDB, fileLogs, type RecordFilter } from "@/api/management";
 import { errMessage, errStatus, type RequestRecord } from "@/api/types";
 import { useLiveRecords } from "@/hooks/use-live-records";
-import { computeCacheHitRate, computeTPS, dayjs, downloadText, formatDuration, formatInt, formatLatencySeconds, formatNumber, formatTPS, formatTime, formatUSD, getLatencyColorClass, getTTFTColorClass, maskKey, resolveTotalInputTokens, toCSV } from "@/lib/format";
+import { computeCacheHitRate, computeTPS, dayjs, downloadText, formatBytes, formatDuration, formatInt, formatLatencySeconds, formatNumber, formatTPS, formatTime, formatUSD, getLatencyColorClass, getTTFTColorClass, maskKey, resolveTotalInputTokens, toCSV } from "@/lib/format";
 import { buildProviderTooltip, formatAuthTypeBadge, formatProviderKeyFallback, getAuthTypeBadgeClass, resolveProviderLabel, splitProviderLabel } from "@/lib/provider-display";
 import { cn } from "@/lib/utils";
 import { usePrefsStore, resolveRange, type TimeRange } from "@/stores/prefs";
@@ -913,6 +913,27 @@ function RecordDetailSheet({ record, onClose, onTrace }: { record: RequestRecord
                         return `${req} → ${act}`;
                       }
                       return act || req || "—";
+                    })()],
+                    [t("requestLogs.detail.requestCompression"), (() => {
+                      const timing = data.timing_breakdown;
+                      if (!timing) return "—";
+                      const encoding = timing.request_compression?.trim();
+                      if (encoding) {
+                        const raw = timing.request_uncompressed_bytes ?? 0;
+                        const wire = timing.request_bytes ?? 0;
+                        if (raw > 0 && wire > 0 && raw > wire) {
+                          const savedPct = (((raw - wire) / raw) * 100).toFixed(1);
+                          return `${encoding} (${formatBytes(raw)} → ${formatBytes(wire)}, -${savedPct}%)`;
+                        }
+                        if (wire > 0) {
+                          return `${encoding} (${formatBytes(wire)})`;
+                        }
+                        return encoding;
+                      }
+                      if (timing.upstream_transport === "websocket" || data.upstream_websocket) {
+                        return "WebSocket";
+                      }
+                      return t("requestLogs.detail.requestCompressionNone");
                     })()],
                     ["Stream", String(data.stream)],
                   ]}

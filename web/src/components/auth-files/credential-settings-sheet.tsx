@@ -22,7 +22,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet";
 import { DetailList, JsonView, SectionCard } from "@/components/shared/misc";
-import { EditorSection, HeadersEditor, ServiceTierSelect, SwitchRow } from "@/components/providers/compat-editor";
+import { EditorSection, HeadersEditor, RequestCompressionSelect, ServiceTierSelect, SwitchRow } from "@/components/providers/compat-editor";
 import { ExcludedModelsEditor, NumberValue, ScopedErrorsEditor } from "@/components/providers/model-editor";
 import { CredentialCustomModelsEditor, normalizeCredentialModels } from "@/components/auth-files/custom-models-editor";
 import { credentials } from "@/api/management";
@@ -30,6 +30,7 @@ import { errMessage, type AuthFileEntry, type CredentialModelEntry } from "@/api
 import { clearCachedModels, getCachedModels, saveCachedModels } from "@/lib/models-cache";
 
 const NON_SERVICE_TIER_PROVIDERS = new Set(["antigravity", "devin", "gemini-cli"]);
+const NON_REQUEST_COMPRESSION_PROVIDERS = new Set(["devin"]);
 const FINGERPRINT_PROFILE_PROVIDERS = new Set(["claude", "kimi", "kimi-ai", "kimi.ai", "kimi.com"]);
 
 interface CredentialDraft {
@@ -41,6 +42,7 @@ interface CredentialDraft {
   proxy_url: string;
   note: string;
   service_tier: string | undefined;
+  request_compression: string | undefined;
   disable_cooling: boolean | undefined;
   websockets: boolean;
   disable_codex_cloaking: boolean | undefined;
@@ -58,6 +60,17 @@ function normalizeServiceTier(raw?: string): string | undefined {
   const tier = (raw ?? "").trim().toLowerCase();
   if (!tier || tier === "auto") return undefined;
   return tier;
+}
+
+function normalizeOAuthRequestCompression(raw?: string): string | undefined {
+  const mode = (raw ?? "").trim().toLowerCase();
+  if (!mode || mode === "none" || mode === "off" || mode === "disabled" || mode === "false" || mode === "identity") {
+    return undefined;
+  }
+  if (mode === "auto" || mode === "zstd" || mode === "gzip") {
+    return mode;
+  }
+  return undefined;
 }
 
 function normalizeHeadersRecord(raw?: Record<string, string>): Record<string, string> {
@@ -92,6 +105,7 @@ function createInitialDraft(entry: AuthFileEntry): CredentialDraft {
     proxy_url: entry.proxy_url ?? "",
     note: entry.note ?? "",
     service_tier: normalizeServiceTier(entry.service_tier),
+    request_compression: normalizeOAuthRequestCompression(entry.request_compression),
     disable_cooling: typeof entry.disable_cooling === "boolean" ? entry.disable_cooling : undefined,
     websockets: Boolean(entry.websockets),
     disable_codex_cloaking: typeof entry.disable_codex_cloaking === "boolean" ? entry.disable_codex_cloaking : undefined,
@@ -114,6 +128,7 @@ function buildPatchFields(
   draft: CredentialDraft,
   capabilities: {
     supportsServiceTier: boolean;
+    supportsRequestCompression: boolean;
     supportsWebsockets: boolean;
     supportsCodexCloaking: boolean;
     supportsSIWC: boolean;
@@ -159,6 +174,14 @@ function buildPatchFields(
     const initTier = normalizeServiceTier(initial.service_tier);
     if (nextTier !== initTier) {
       fields.service_tier = nextTier ?? null;
+    }
+  }
+
+  if (capabilities.supportsRequestCompression) {
+    const nextComp = normalizeOAuthRequestCompression(draft.request_compression);
+    const initComp = normalizeOAuthRequestCompression(initial.request_compression);
+    if (nextComp !== initComp) {
+      fields.request_compression = nextComp ?? null;
     }
   }
 
@@ -259,6 +282,7 @@ export function CredentialSettingsSheet({
   const capabilities = useMemo(
     () => ({
       supportsServiceTier: !NON_SERVICE_TIER_PROVIDERS.has(provider),
+      supportsRequestCompression: !NON_REQUEST_COMPRESSION_PROVIDERS.has(provider),
       supportsWebsockets: isCodex || isXAI,
       supportsCodexCloaking: isCodex || isXAI,
       supportsSIWC: isCodex && Boolean(entry.siwc_bound),
@@ -472,6 +496,20 @@ export function CredentialSettingsSheet({
                         <ServiceTierSelect
                           value={draft.service_tier}
                           onChange={(value) => patchDraft("service_tier", value)}
+                        />
+                      }
+                    />
+                  ) : null}
+
+                  {capabilities.supportsRequestCompression ? (
+                    <SwitchRow
+                      label={t("providers.requestCompression")}
+                      hint={t("providers.oauthRequestCompressionHint")}
+                      control={
+                        <RequestCompressionSelect
+                          defaultMode="none"
+                          value={draft.request_compression}
+                          onChange={(value) => patchDraft("request_compression", value)}
                         />
                       }
                     />

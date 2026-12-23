@@ -14,20 +14,22 @@ import (
 // httpTimingTracker aggregates per-phase network timings across one or more
 // upstream HTTP RoundTrips executed under a single UsageReporter.
 type httpTimingTracker struct {
-	mu                sync.Mutex
-	roundTrips        int
-	requestBytes      int64
-	dnsDur            time.Duration
-	connectDur        time.Duration
-	tlsDur            time.Duration
-	connAcquireDur    time.Duration
-	requestWriteDur   time.Duration
-	serverWaitDur     time.Duration
-	lastFirstRespByte time.Time
-	connReused        bool
-	connWasIdle       bool
-	connIdleDur       time.Duration
-	upstreamTransport string
+	mu                       sync.Mutex
+	roundTrips               int
+	requestBytes             int64
+	requestUncompressedBytes int64
+	requestCompression       string
+	dnsDur                   time.Duration
+	connectDur               time.Duration
+	tlsDur                   time.Duration
+	connAcquireDur           time.Duration
+	requestWriteDur          time.Duration
+	serverWaitDur            time.Duration
+	lastFirstRespByte        time.Time
+	connReused               bool
+	connWasIdle              bool
+	connIdleDur              time.Duration
+	upstreamTransport        string
 }
 
 // httpTripTiming captures httptrace milestones for a single RoundTrip invocation.
@@ -55,10 +57,31 @@ type httpTripTiming struct {
 	tlsSpanStart time.Time
 	tlsDur       time.Duration
 
-	gotConn     bool
-	connReused  bool
-	connWasIdle bool
-	connIdleDur time.Duration
+	gotConn        bool
+	sawDialAttempt bool
+	connReused     bool
+	connWasIdle    bool
+	connIdleDur    time.Duration
+}
+
+func (t *httpTripTiming) wasConnAcquired() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	got := t.gotConn
+	t.mu.Unlock()
+	return got
+}
+
+func (t *httpTripTiming) attemptedDial() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	saw := t.sawDialAttempt
+	t.mu.Unlock()
+	return saw
 }
 
 func newHTTPTripTiming(start time.Time) *httpTripTiming {
@@ -73,11 +96,13 @@ func (t *httpTripTiming) clientTrace() *httptrace.ClientTrace {
 			if t.tGetConn.IsZero() {
 				t.tGetConn = now
 			}
+			t.sawDialAttempt = true
 			t.mu.Unlock()
 		},
 		DNSStart: func(httptrace.DNSStartInfo) {
 			now := time.Now()
 			t.mu.Lock()
+			t.sawDialAttempt = true
 			if t.activeDNS == 0 {
 				t.dnsSpanStart = now
 			}
@@ -101,6 +126,7 @@ func (t *httpTripTiming) clientTrace() *httptrace.ClientTrace {
 		ConnectStart: func(string, string) {
 			now := time.Now()
 			t.mu.Lock()
+			t.sawDialAttempt = true
 			if t.activeConnect == 0 {
 				t.connectSpanStart = now
 			}
@@ -285,6 +311,33 @@ func (tr *httpTimingTracker) finishTrip(trip *httpTripTiming, errRoundTrip error
 	tr.mu.Unlock()
 }
 
+func (tr *httpTimingTracker) recordRequestCompression(encoding string, uncompressedBytes, wireBytes int64) {
+	if tr == nil {
+		return
+	}
+	tr.mu.Lock()
+	tr.requestCompression = strings.TrimSpace(strings.ToLower(encoding))
+	if tr.requestCompression == "" || tr.requestCompression == "none" || tr.requestCompression == "identity" {
+		tr.requestCompression = ""
+		tr.requestUncompressedBytes = 0
+	} else if uncompressedBytes > 0 {
+		tr.requestUncompressedBytes = uncompressedBytes
+	}
+	if wireBytes > 0 {
+		tr.requestBytes = wireBytes
+	}
+	tr.mu.Unlock()
+}
+
+func (tr *httpTimingTracker) setPrecompressedUncompressedBytes(n int64) {
+	if tr == nil || n <= 0 {
+		return
+	}
+	tr.mu.Lock()
+	tr.requestUncompressedBytes = n
+	tr.mu.Unlock()
+}
+
 func (r *UsageReporter) buildTimingBreakdown(now time.Time, ttft time.Duration, hasTTFT bool) *usage.TimingBreakdown {
 	if r == nil {
 		return nil
@@ -297,6 +350,8 @@ func (r *UsageReporter) buildTimingBreakdown(now time.Time, ttft time.Duration, 
 	r.timing.mu.Lock()
 	roundTrips := r.timing.roundTrips
 	requestBytes := r.timing.requestBytes
+	requestUncompressedBytes := r.timing.requestUncompressedBytes
+	requestCompression := r.timing.requestCompression
 	dnsDur := r.timing.dnsDur
 	connectDur := r.timing.connectDur
 	tlsDur := r.timing.tlsDur
@@ -315,18 +370,20 @@ func (r *UsageReporter) buildTimingBreakdown(now time.Time, ttft time.Duration, 
 	}
 
 	tb := &usage.TimingBreakdown{
-		DNSMS:             durationToMS(dnsDur),
-		ConnectMS:         durationToMS(connectDur),
-		TLSMS:             durationToMS(tlsDur),
-		ConnAcquireMS:     durationToMS(connAcquireDur),
-		RequestWriteMS:    durationToMS(requestWriteDur),
-		ServerWaitMS:      durationToMS(serverWaitDur),
-		ConnReused:        connReused,
-		ConnWasIdle:       connWasIdle,
-		ConnIdleMS:        durationToMS(connIdleDur),
-		RequestBytes:      requestBytes,
-		RoundTrips:        roundTrips,
-		UpstreamTransport: transport,
+		DNSMS:                    durationToMS(dnsDur),
+		ConnectMS:                durationToMS(connectDur),
+		TLSMS:                    durationToMS(tlsDur),
+		ConnAcquireMS:            durationToMS(connAcquireDur),
+		RequestWriteMS:           durationToMS(requestWriteDur),
+		ServerWaitMS:             durationToMS(serverWaitDur),
+		ConnReused:               connReused,
+		ConnWasIdle:              connWasIdle,
+		ConnIdleMS:               durationToMS(connIdleDur),
+		RequestBytes:             requestBytes,
+		RequestUncompressedBytes: requestUncompressedBytes,
+		RequestCompression:       requestCompression,
+		RoundTrips:               roundTrips,
+		UpstreamTransport:        transport,
 	}
 
 	if !r.inboundStart.IsZero() && !r.requestedAt.IsZero() && !r.requestedAt.Before(r.inboundStart) {

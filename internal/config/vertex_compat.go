@@ -82,6 +82,10 @@ type VertexCompatKey struct {
 	// ServiceTier optionally forces the outbound service_tier for requests routed to this credential.
 	// Omitted or "auto" preserves the downstream client's requested service tier.
 	ServiceTier string `yaml:"service-tier,omitempty" json:"service-tier,omitempty"`
+
+	// RequestCompression controls outbound HTTP request body compression for this credential:
+	// "" / "auto" (default optimistic zstd -> gzip -> none probing), "zstd", "gzip", or "none".
+	RequestCompression string `yaml:"request-compression,omitempty" json:"request-compression,omitempty"`
 }
 
 func (k VertexCompatKey) GetName() string     { return k.Name }
@@ -141,6 +145,7 @@ func (cfg *Config) SanitizeVertexCompatKeys() {
 		entry.ProxyURL = strings.TrimSpace(entry.ProxyURL)
 		entry.OpenAPILocation = strings.TrimSpace(entry.OpenAPILocation)
 		entry.ServiceTier = NormalizeConfiguredServiceTier(entry.ServiceTier)
+		entry.RequestCompression = NormalizeConfiguredRequestCompression(entry.RequestCompression)
 		entry.Headers = NormalizeHeaders(entry.Headers)
 		entry.ExcludedModels, entry.Disabled = migrateExcludedAllToDisabled(entry.ExcludedModels, entry.Disabled)
 

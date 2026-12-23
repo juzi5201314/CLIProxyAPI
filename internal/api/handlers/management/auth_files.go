@@ -916,6 +916,9 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		if serviceTier := auth.ServiceTierOverride(); serviceTier != "" {
 			entry[coreauth.AttributeServiceTier] = serviceTier
 		}
+		if reqComp := auth.RequestCompressionMode(); reqComp != "" {
+			entry[coreauth.AttributeRequestCompression] = reqComp
+		}
 		if disableCooling, ok := auth.DisableCoolingOverride(); ok {
 			entry["disable_cooling"] = disableCooling
 		}
@@ -1048,6 +1051,9 @@ func populateV8AuthFileFieldsFromJSON(fileData gin.H, data []byte) {
 	}
 	if serviceTier := auth.ServiceTierOverride(); serviceTier != "" {
 		fileData[coreauth.AttributeServiceTier] = serviceTier
+	}
+	if reqComp := auth.RequestCompressionMode(); reqComp != "" {
+		fileData[coreauth.AttributeRequestCompression] = reqComp
 	}
 	if disableCooling, ok := auth.DisableCoolingOverride(); ok {
 		fileData["disable_cooling"] = disableCooling

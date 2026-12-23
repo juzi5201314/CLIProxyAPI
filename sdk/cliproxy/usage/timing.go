@@ -42,6 +42,12 @@ type TimingBreakdown struct {
 	ConnIdleMS int64 `json:"conn_idle_ms,omitempty"`
 	// RequestBytes is the outbound upstream request body size in bytes when known.
 	RequestBytes int64 `json:"request_bytes,omitempty"`
+	// RequestUncompressedBytes is the original uncompressed outbound request body size
+	// in bytes when request body compression was applied.
+	RequestUncompressedBytes int64 `json:"request_uncompressed_bytes,omitempty"`
+	// RequestCompression is the Content-Encoding applied to the final outbound upstream
+	// request body (for example "zstd" or "gzip"), or empty when sent uncompressed.
+	RequestCompression string `json:"request_compression,omitempty"`
 	// RoundTrips counts HTTP RoundTrip invocations performed under this attempt.
 	RoundTrips int `json:"round_trips,omitempty"`
 	// UpstreamTransport identifies the upstream transport mode ("http", "websocket").
@@ -65,6 +71,8 @@ func (t *TimingBreakdown) Valid() bool {
 		t.StreamTransferMS > 0 ||
 		t.ConnReused ||
 		t.RequestBytes > 0 ||
+		t.RequestUncompressedBytes > 0 ||
+		t.RequestCompression != "" ||
 		t.RoundTrips > 0 ||
 		t.UpstreamTransport != ""
 }

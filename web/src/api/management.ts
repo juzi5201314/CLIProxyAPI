@@ -558,6 +558,7 @@ const V8_SHARED_KEY_FIELDS = new Set([
   "max-concurrency",
   "request-scoped-errors",
   "service-tier",
+  "request-compression",
   "connection-pool",
 ]);
 

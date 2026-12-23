@@ -105,6 +105,13 @@ func openAICompatConnectionPool(compat *config.OpenAICompatibility, entry *confi
 	return &merged
 }
 
+func effectiveAPIKeyRequestCompression(raw string) string {
+	if mode := config.NormalizeConfiguredRequestCompression(raw); mode != "" {
+		return mode
+	}
+	return coreauth.RequestCompressionAuto
+}
+
 func addWeightToAttrs(weight *int, attrs map[string]string) {
 	if weight == nil {
 		return
@@ -230,6 +237,7 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 		if serviceTier := config.NormalizeConfiguredServiceTier(entry.ServiceTier); serviceTier != "" {
 			attrs["service_tier"] = serviceTier
 		}
+		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(entry.RequestCompression)
 		if hash := diff.ComputeGeminiModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
@@ -311,6 +319,7 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 		if serviceTier := config.NormalizeConfiguredServiceTier(ck.ServiceTier); serviceTier != "" {
 			attrs["service_tier"] = serviceTier
 		}
+		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(ck.RequestCompression)
 		if ck.RebuildMidSystemMessage {
 			attrs["rebuild_mid_system_message"] = "true"
 		}
@@ -414,6 +423,7 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		if serviceTier := config.NormalizeConfiguredServiceTier(entry.ServiceTier); serviceTier != "" {
 			attrs["service_tier"] = serviceTier
 		}
+		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(entry.RequestCompression)
 		if entry.Websockets {
 			attrs["websockets"] = "true"
 		}
@@ -511,6 +521,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 			if serviceTier := config.NormalizeConfiguredServiceTier(compat.ServiceTier); serviceTier != "" {
 				attrs["service_tier"] = serviceTier
 			}
+			attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
 			addWeightToAttrs(entry.Weight, attrs)
 			addMaxConcurrencyToAttrs(entry.MaxConcurrency, attrs)
 			addProviderMaxConcurrencyToAttrs(compat.MaxConcurrency, providerConcurrencyKey, attrs)
@@ -569,6 +580,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 			if serviceTier := config.NormalizeConfiguredServiceTier(compat.ServiceTier); serviceTier != "" {
 				attrs["service_tier"] = serviceTier
 			}
+			attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
 			addProviderMaxConcurrencyToAttrs(compat.MaxConcurrency, providerConcurrencyKey, attrs)
 			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {
 				attrs["models_hash"] = hash
@@ -660,6 +672,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		if serviceTier := config.NormalizeConfiguredServiceTier(compat.ServiceTier); serviceTier != "" {
 			attrs["service_tier"] = serviceTier
 		}
+		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
 		a := &coreauth.Auth{
 			ID:         id,
 			Provider:   providerName,
