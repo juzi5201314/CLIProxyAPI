@@ -57,31 +57,10 @@ type httpTripTiming struct {
 	tlsSpanStart time.Time
 	tlsDur       time.Duration
 
-	gotConn        bool
-	sawDialAttempt bool
-	connReused     bool
-	connWasIdle    bool
-	connIdleDur    time.Duration
-}
-
-func (t *httpTripTiming) wasConnAcquired() bool {
-	if t == nil {
-		return false
-	}
-	t.mu.Lock()
-	got := t.gotConn
-	t.mu.Unlock()
-	return got
-}
-
-func (t *httpTripTiming) attemptedDial() bool {
-	if t == nil {
-		return false
-	}
-	t.mu.Lock()
-	saw := t.sawDialAttempt
-	t.mu.Unlock()
-	return saw
+	gotConn     bool
+	connReused  bool
+	connWasIdle bool
+	connIdleDur time.Duration
 }
 
 func newHTTPTripTiming(start time.Time) *httpTripTiming {
@@ -96,13 +75,11 @@ func (t *httpTripTiming) clientTrace() *httptrace.ClientTrace {
 			if t.tGetConn.IsZero() {
 				t.tGetConn = now
 			}
-			t.sawDialAttempt = true
 			t.mu.Unlock()
 		},
 		DNSStart: func(httptrace.DNSStartInfo) {
 			now := time.Now()
 			t.mu.Lock()
-			t.sawDialAttempt = true
 			if t.activeDNS == 0 {
 				t.dnsSpanStart = now
 			}
@@ -126,7 +103,6 @@ func (t *httpTripTiming) clientTrace() *httptrace.ClientTrace {
 		ConnectStart: func(string, string) {
 			now := time.Now()
 			t.mu.Lock()
-			t.sawDialAttempt = true
 			if t.activeConnect == 0 {
 				t.connectSpanStart = now
 			}

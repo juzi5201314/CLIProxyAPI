@@ -206,7 +206,7 @@ func TestRequestCompressionAutoFallsBackToPlainAndLatchesNone(t *testing.T) {
 		seen = append(seen, enc)
 		if enc != "" {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid json"}`))
+			_, _ = w.Write([]byte(`{"error":"unsupported content encoding"}`))
 			return
 		}
 		raw, _ := io.ReadAll(r.Body)
@@ -269,11 +269,14 @@ func TestRequestCompressionAutoDoesNotPoisonCacheOnBusinessError(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Request 1: fails even on plaintext -> cache must NOT latch "none".
+	// Request 1: a business error must not trigger a retry or latch "none".
 	r1 := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
 	resp1, body1 := postJSON(t, r1.TrackHTTPClient(srv.Client()), srv.URL+"/v1/chat/completions", payload)
 	if resp1.StatusCode != http.StatusBadRequest || !strings.Contains(body1, "context length exceeded") {
 		t.Fatalf("resp1 = %d %q, want 400 business error", resp1.StatusCode, body1)
+	}
+	if tb := r1.buildTimingBreakdown(time.Now(), 0, false); tb.RoundTrips != 1 || tb.RequestCompression != "zstd" {
+		t.Fatalf("first request = %+v, want one zstd trip", tb)
 	}
 
 	// Request 2: now succeeds -> probes zstd fresh and latches zstd!

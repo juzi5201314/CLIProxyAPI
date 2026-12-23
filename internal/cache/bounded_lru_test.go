@@ -28,6 +28,24 @@ func TestBoundedLRUEvictsLeastRecentlyUsed(t *testing.T) {
 	}
 }
 
+func TestBoundedLRUSetRefreshesAndEvictsOutsideLock(t *testing.T) {
+	var cache *BoundedLRU[string, int]
+	var evictions int
+	cache = NewBoundedLRU(2, func(key string, value int) {
+		evictions++
+		if key != "b" || value != 2 || cache.Len() != 2 {
+			t.Fatalf("eviction = %q, %d, size = %d", key, value, cache.Len())
+		}
+	})
+	cache.Set("a", 1)
+	cache.GetOrAdd("b", func() int { return 2 })
+	cache.Set("a", 3)
+	cache.Set("c", 4)
+	if value, ok := cache.Get("a"); !ok || value != 3 || evictions != 1 {
+		t.Fatalf("updated entry = %d/%v, evictions = %d", value, ok, evictions)
+	}
+}
+
 func TestBoundedLRUCreatesOneValuePerKeyConcurrently(t *testing.T) {
 	cache := NewBoundedLRU[string, int](2, nil)
 	started := make(chan struct{})

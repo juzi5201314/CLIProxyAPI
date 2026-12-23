@@ -122,14 +122,9 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		}
 	}
 	baseURL := ""
-	providerName := ""
 	if auth != nil {
 		if auth.Attributes != nil {
 			baseURL = strings.TrimSpace(auth.Attributes["base_url"])
-			providerName = strings.TrimSpace(auth.Attributes["provider_name"])
-			if providerName == "" {
-				providerName = strings.TrimSpace(auth.Attributes["compat_name"])
-			}
 		}
 		if baseURL == "" && auth.Metadata != nil {
 			if v, ok := auth.Metadata["base_url"].(string); ok {
@@ -147,7 +142,7 @@ func NewUsageReporter(ctx context.Context, provider, model string, auth *cliprox
 		selectionID:     usage.SelectionIDFromContext(ctx),
 		homeSelection:   usage.HomeSelectionFromContext(ctx),
 		provider:        provider,
-		providerName:    providerName,
+		providerName:    authProviderName(auth),
 		baseURL:         baseURL,
 		model:           model,
 		alias:           strings.TrimSpace(alias),
@@ -483,17 +478,11 @@ func (r *UsageReporter) trackHTTPClient(client *http.Client, packetOnly bool) *h
 	if r == nil || client == nil {
 		return client
 	}
-	tracked := *client
-	transport := tracked.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
-	}
-	tracked.Transport = usageTTFTRoundTripper{
-		base:       transport,
+	return requestCompressionTransport{
+		mode:       r.requestCompressionMode,
 		reporter:   r,
 		packetOnly: packetOnly,
-	}
-	return &tracked
+	}.wrap(client)
 }
 
 func (r *UsageReporter) ObserveResponse(resp *http.Response) {
@@ -565,6 +554,10 @@ func (r *UsageReporter) RecordFirstPacket() {
 // read check to return immediately with zero write lock contention once TTFT is set
 // or when subsequent non-token metadata frames arrive after the first packet.
 func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
+	r.observeTokenEventAt(isToken, time.Time{})
+}
+
+func (r *UsageReporter) observeTokenEventAt(isToken bool, at time.Time) {
 	if r == nil {
 		return
 	}
@@ -590,12 +583,15 @@ func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
 	if r.ttftSet {
 		return
 	}
+	if at.IsZero() {
+		at = time.Now()
+	}
 	if !r.firstPacketSet {
-		r.firstPacketDuration = time.Since(start)
+		r.firstPacketDuration = at.Sub(start)
 		r.firstPacketSet = true
 	}
 	if isToken {
-		r.ttft = time.Since(start)
+		r.ttft = at.Sub(start)
 		r.ttftSet = true
 		r.ttftStart = time.Time{}
 	}
@@ -904,24 +900,24 @@ func (r *UsageReporter) ttftDurationWithFlag() (time.Duration, bool) {
 	return 0, false
 }
 
-type usageTTFTRoundTripper struct {
-	base       http.RoundTripper
-	reporter   *UsageReporter
-	packetOnly bool
-}
-
-func (t usageTTFTRoundTripper) executeSingleTrip(req *http.Request) (*http.Response, *httpTripTiming, error) {
+func (t requestCompressionTransport) executeSingleTrip(req *http.Request, rawBytes int64) (*http.Response, error) {
+	if t.reporter == nil {
+		return t.base.RoundTrip(req)
+	}
 	t.reporter.StartResponseTTFT()
 	tracedReq, trip := t.reporter.timing.beginTrip(req)
 	resp, errRoundTrip := t.base.RoundTrip(tracedReq)
 	t.reporter.timing.finishTrip(trip, errRoundTrip)
-	return resp, trip, errRoundTrip
+	t.reporter.timing.recordRequestCompression(existingRequestContentEncoding(req), rawBytes, req.ContentLength)
+	return resp, errRoundTrip
 }
 
-func (t usageTTFTRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+func (t requestCompressionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.reporter != nil {
+		cliproxyexecutor.MarkUpstreamAttempt(req.Context())
+	}
 	resp, errRoundTrip := t.roundTripWithRequestCompression(req)
-	if errRoundTrip != nil {
+	if errRoundTrip != nil || t.reporter == nil {
 		return resp, errRoundTrip
 	}
 	if t.packetOnly {

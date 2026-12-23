@@ -45,23 +45,7 @@ func (cache *BoundedLRU[K, V]) GetOrAdd(key K, create func() V) V {
 	}
 
 	value := create()
-	element := cache.order.PushFront(boundedLRUEntry[K, V]{key: key, value: value})
-	cache.entries[key] = element
-
-	var evicted boundedLRUEntry[K, V]
-	didEvict := false
-	if cache.order.Len() > cache.capacity {
-		oldest := cache.order.Back()
-		evicted = oldest.Value.(boundedLRUEntry[K, V])
-		delete(cache.entries, evicted.key)
-		cache.order.Remove(oldest)
-		didEvict = true
-	}
-	cache.mu.Unlock()
-
-	if didEvict && cache.onEvict != nil {
-		cache.onEvict(evicted.key, evicted.value)
-	}
+	cache.insertAndUnlock(key, value)
 	return value
 }
 
@@ -87,21 +71,22 @@ func (cache *BoundedLRU[K, V]) Set(key K, value V) {
 		return
 	}
 
-	element := cache.order.PushFront(boundedLRUEntry[K, V]{key: key, value: value})
-	cache.entries[key] = element
+	cache.insertAndUnlock(key, value)
+}
 
-	var evicted boundedLRUEntry[K, V]
-	didEvict := false
-	if cache.order.Len() > cache.capacity {
-		oldest := cache.order.Back()
-		evicted = oldest.Value.(boundedLRUEntry[K, V])
-		delete(cache.entries, evicted.key)
-		cache.order.Remove(oldest)
-		didEvict = true
+// insertAndUnlock adds a missing key and releases the lock before any callback.
+func (cache *BoundedLRU[K, V]) insertAndUnlock(key K, value V) {
+	cache.entries[key] = cache.order.PushFront(boundedLRUEntry[K, V]{key: key, value: value})
+	if cache.order.Len() <= cache.capacity {
+		cache.mu.Unlock()
+		return
 	}
+	oldest := cache.order.Back()
+	evicted := cache.order.Remove(oldest).(boundedLRUEntry[K, V])
+	delete(cache.entries, evicted.key)
 	cache.mu.Unlock()
 
-	if didEvict && cache.onEvict != nil {
+	if cache.onEvict != nil {
 		cache.onEvict(evicted.key, evicted.value)
 	}
 }

@@ -3,145 +3,23 @@ package helps
 import (
 	"bytes"
 	"compress/gzip"
-	"context"
-	"errors"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/klauspost/compress/zstd"
-	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 const (
-	requestCompressionMinBytes      = 1024
-	requestCompressionCacheCapacity = 1024
-	requestCompressionCacheTTL      = 24 * time.Hour
-	requestCompressionKVKeyPrefix   = "reqcomp:v1:"
-	requestCompressionPeekLimit     = 16 << 10
-	requestCompressionDrainLimit    = 64 << 10
+	requestCompressionMinBytes   = 1024
+	requestCompressionPeekLimit  = 16 << 10
+	requestCompressionDrainLimit = 64 << 10
 )
-
-type requestCompressionCacheEntry struct {
-	Encoding  string    `json:"encoding"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type requestCompressionCapabilityCache struct {
-	lru *internalcache.BoundedLRU[string, requestCompressionCacheEntry]
-
-	clockMu sync.RWMutex
-	nowFunc func() time.Time
-}
-
-func newRequestCompressionCapabilityCache() *requestCompressionCapabilityCache {
-	return &requestCompressionCapabilityCache{
-		lru:     internalcache.NewBoundedLRU[string, requestCompressionCacheEntry](requestCompressionCacheCapacity, nil),
-		nowFunc: time.Now,
-	}
-}
-
-func (c *requestCompressionCapabilityCache) now() time.Time {
-	c.clockMu.RLock()
-	fn := c.nowFunc
-	c.clockMu.RUnlock()
-	if fn == nil {
-		return time.Now()
-	}
-	return fn()
-}
-
-func (c *requestCompressionCapabilityCache) setClock(fn func() time.Time) {
-	c.clockMu.Lock()
-	if fn == nil {
-		c.nowFunc = time.Now
-	} else {
-		c.nowFunc = fn
-	}
-	c.clockMu.Unlock()
-}
-
-func (c *requestCompressionCapabilityCache) reset() {
-	c.lru.Purge()
-}
-
-func (c *requestCompressionCapabilityCache) get(ctx context.Context, endpointKey string) (string, bool) {
-	if endpointKey == "" {
-		return "", false
-	}
-	now := c.now()
-	if entry, ok := c.lru.Get(endpointKey); ok {
-		if validCachedCompressionEntry(entry, now) {
-			return entry.Encoding, true
-		}
-		c.lru.Delete(endpointKey)
-	}
-	var persisted requestCompressionCacheEntry
-	if _, found := kvstore.KVGetJSONBestEffort(ctx, requestCompressionKVKey(endpointKey), &persisted); found {
-		if validCachedCompressionEntry(persisted, now) {
-			c.lru.Set(endpointKey, persisted)
-			return persisted.Encoding, true
-		}
-	}
-	return "", false
-}
-
-func (c *requestCompressionCapabilityCache) set(ctx context.Context, endpointKey, encoding string) {
-	if endpointKey == "" {
-		return
-	}
-	encoding = normalizeCachedCompressionEncoding(encoding)
-	if encoding == "" {
-		return
-	}
-	entry := requestCompressionCacheEntry{
-		Encoding:  encoding,
-		UpdatedAt: c.now().UTC(),
-	}
-	c.lru.Set(endpointKey, entry)
-	kvstore.KVSetJSONBestEffort(ctx, requestCompressionKVKey(endpointKey), entry, requestCompressionCacheTTL)
-}
-
-func validCachedCompressionEntry(entry requestCompressionCacheEntry, now time.Time) bool {
-	if normalizeCachedCompressionEncoding(entry.Encoding) == "" {
-		return false
-	}
-	if entry.UpdatedAt.IsZero() {
-		return false
-	}
-	age := now.Sub(entry.UpdatedAt)
-	return age >= -time.Minute && age < requestCompressionCacheTTL
-}
-
-func normalizeCachedCompressionEncoding(encoding string) string {
-	switch strings.ToLower(strings.TrimSpace(encoding)) {
-	case cliproxyauth.RequestCompressionZstd:
-		return cliproxyauth.RequestCompressionZstd
-	case cliproxyauth.RequestCompressionGzip:
-		return cliproxyauth.RequestCompressionGzip
-	case cliproxyauth.RequestCompressionNone:
-		return cliproxyauth.RequestCompressionNone
-	default:
-		return ""
-	}
-}
-
-func requestCompressionKVKey(endpointKey string) string {
-	return requestCompressionKVKeyPrefix + kvstore.HashKeyPart(endpointKey)
-}
-
-var defaultRequestCompressionCache = newRequestCompressionCapabilityCache()
-
-// ResetRequestCompressionCache clears the in-memory endpoint compression capability cache.
-func ResetRequestCompressionCache() {
-	defaultRequestCompressionCache.reset()
-}
 
 var (
 	requestZstdEncoderOnce sync.Once
@@ -203,55 +81,6 @@ func compressRequestBody(raw []byte, encoding string) ([]byte, bool) {
 	default:
 		return nil, false
 	}
-}
-
-// requestCompressionEndpointKey builds the (origin, path) cache key for an upstream URL.
-// Default scheme ports are stripped and Gemini/Vertex model-action paths normalize the model
-// name segment (/models/{model}:{action} -> /models/*:{action}) so sibling models share one entry.
-func requestCompressionEndpointKey(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Host))
-	if host == "" {
-		return ""
-	}
-	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
-	if scheme == "" {
-		scheme = "https"
-	}
-	if scheme == "https" && strings.HasSuffix(host, ":443") {
-		host = strings.TrimSuffix(host, ":443")
-	} else if scheme == "http" && strings.HasSuffix(host, ":80") {
-		host = strings.TrimSuffix(host, ":80")
-	}
-	path := normalizeCompressionEndpointPath(u.Path)
-	return scheme + "://" + host + path
-}
-
-func normalizeCompressionEndpointPath(rawPath string) string {
-	if rawPath == "" {
-		return "/"
-	}
-	const marker = "/models/"
-	idx := strings.Index(rawPath, marker)
-	if idx < 0 {
-		return rawPath
-	}
-	restStart := idx + len(marker)
-	rest := rawPath[restStart:]
-	nextSlash := strings.IndexByte(rest, '/')
-	seg := rest
-	suffix := ""
-	if nextSlash >= 0 {
-		seg = rest[:nextSlash]
-		suffix = rest[nextSlash:]
-	}
-	colon := strings.IndexByte(seg, ':')
-	if colon <= 0 {
-		return rawPath
-	}
-	return rawPath[:restStart] + "*" + seg[colon:] + suffix
 }
 
 func existingRequestContentEncoding(req *http.Request) string {
@@ -319,282 +148,193 @@ func discardAndCloseBody(body io.ReadCloser) {
 	_ = body.Close()
 }
 
+// Restore both sampled bytes and a possible read error for the caller.
 type restoredReadCloser struct {
-	io.Reader
-	closer io.Closer
+	io.ReadCloser
+	prefix []byte
+	err    error
 }
 
-func (r *restoredReadCloser) Close() error {
-	if r == nil || r.closer == nil {
-		return nil
+func (r *restoredReadCloser) Read(p []byte) (int, error) {
+	if len(r.prefix) > 0 {
+		n := copy(p, r.prefix)
+		r.prefix = r.prefix[n:]
+		return n, nil
 	}
-	return r.closer.Close()
+	if r.err != nil {
+		err := r.err
+		r.err = nil
+		return 0, err
+	}
+	return r.ReadCloser.Read(p)
 }
 
-func shouldFallbackOnTransportError(ctx context.Context, trip *httpTripTiming, err error) bool {
-	if err == nil {
-		return false
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
-		return false
-	}
-	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return false
-	}
-	if trip != nil && trip.attemptedDial() && !trip.wasConnAcquired() {
-		return false
-	}
-	return true
-}
-
-func shouldProbeFallbackOnStatus(statusCode int) bool {
-	if statusCode >= 200 && statusCode < 400 {
-		return false
-	}
-	switch statusCode {
-	case http.StatusUnauthorized,
-		http.StatusPaymentRequired,
-		http.StatusProxyAuthRequired,
-		http.StatusTooManyRequests:
-		return false
-	default:
-		return true
-	}
-}
-
-func shouldCachedEncodingFallbackOnResponse(resp *http.Response) bool {
-	if resp == nil {
-		return false
-	}
+// Only an explicit rejection permits replaying a potentially billable POST.
+func (t requestCompressionTransport) encodingRejected(resp *http.Response, encoding string) bool {
 	if resp.StatusCode == http.StatusUnsupportedMediaType {
 		return true
 	}
-	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusForbidden {
+	if (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusForbidden) ||
+		resp.Body == nil || resp.ContentLength > requestCompressionPeekLimit {
 		return false
 	}
-	if resp.Body == nil {
+	// Sampled bytes might belong to a discarded attempt. Commit their arrival
+	// time only if this response will actually be returned to the executor.
+	var firstRead time.Time
+	probe := &usageTTFTReadCloser{ReadCloser: resp.Body, mark: func() { firstRead = time.Now() }}
+	peeked, errRead := io.ReadAll(io.LimitReader(probe, requestCompressionPeekLimit+1))
+	resp.Body = &restoredReadCloser{ReadCloser: resp.Body, prefix: peeked, err: errRead}
+	if errRead == nil && len(peeked) <= requestCompressionPeekLimit && looksLikeEncodingRejection(resp.Header, peeked, encoding) {
 		return true
 	}
-	peeked, errRead := io.ReadAll(io.LimitReader(resp.Body, requestCompressionPeekLimit))
-	resp.Body = &restoredReadCloser{
-		Reader: io.MultiReader(bytes.NewReader(peeked), resp.Body),
-		closer: resp.Body,
+	if t.reporter != nil && !firstRead.IsZero() {
+		t.reporter.observeTokenEventAt(!t.packetOnly, firstRead)
 	}
-	if errRead != nil {
-		return false
-	}
-	return looksLikeEncodingRejection(resp.Header, peeked)
+	return false
 }
 
-var encodingRejectionPhrases = []string{
-	"content-encoding",
-	"unsupported encoding",
-	"unsupported content encoding",
-	"cannot decompress",
-	"failed to decompress",
-	"failed to decode",
-	"invalid gzip",
-	"invalid zstd",
-	"invalid json",
-	"malformed json",
-	"unexpected character",
-	"invalid character",
-	"unexpected end of json",
-	"could not parse",
-	"unable to parse",
-	"json parse error",
-}
-
-func looksLikeEncodingRejection(header http.Header, bodySample []byte) bool {
-	sample := bodySample
+func looksLikeEncodingRejection(header http.Header, sample []byte, encoding string) bool {
 	if enc := strings.TrimSpace(header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
-		if !isJSONContentType(header.Get("Content-Type")) {
-			return true
+		decoded, errDecode := DecodeResponseBody(io.NopCloser(bytes.NewReader(sample)), header)
+		if errDecode != nil {
+			return false
 		}
-		if decoded, errDecode := DecodeResponseBody(io.NopCloser(bytes.NewReader(bodySample)), header); errDecode == nil {
-			if plain, errRead := io.ReadAll(io.LimitReader(decoded, requestCompressionPeekLimit)); errRead == nil {
-				sample = plain
-			}
-			_ = decoded.Close()
+		plain, errRead := io.ReadAll(io.LimitReader(decoded, requestCompressionPeekLimit+1))
+		_ = decoded.Close()
+		if errRead != nil || len(plain) > requestCompressionPeekLimit {
+			return false
 		}
+		sample = plain
 	}
-	trimmed := bytes.TrimSpace(sample)
-	if len(trimmed) == 0 {
+	sample = bytes.TrimSpace(sample)
+	if len(sample) == 0 {
+		return false
+	}
+	if sample[0] != '{' && sample[0] != '[' {
+		return encodingRejectionMessage(string(sample), encoding)
+	}
+	// Do not match arbitrary request data echoed alongside an API error.
+	if !ojson.ValidBytes(sample) {
+		return false
+	}
+	switch ojson.GetBytesNoCopy(sample, "error.details.error_code").String() {
+	case "request_body_encoding_unsupported", "request_body_encoding_invalid":
 		return true
 	}
-	if trimmed[0] != '{' && trimmed[0] != '[' {
-		return true
-	}
-	lower := strings.ToLower(string(trimmed))
-	for _, phrase := range encodingRejectionPhrases {
-		if strings.Contains(lower, phrase) {
+	for _, path := range []string{"error", "error.code", "error.type", "error.message", "message", "detail", "code"} {
+		if node := ojson.GetBytesNoCopy(sample, path); node.Type == ojson.String && encodingRejectionMessage(node.String(), encoding) {
 			return true
 		}
 	}
 	return false
 }
 
-// roundTripWithRequestCompression applies configured or auto-probed request body compression
-// before executing tracked HTTP trips. It guarantees that any pre-existing Content-Encoding
-// (such as Codex's legacy upstream compression) is preserved and observed without double-compressing.
-func (t usageTTFTRoundTripper) roundTripWithRequestCompression(req *http.Request) (*http.Response, error) {
-	if existingEnc := existingRequestContentEncoding(req); existingEnc != "" {
-		resp, _, errTrip := t.executeSingleTrip(req)
-		t.reporter.timing.recordRequestCompression(existingEnc, 0, req.ContentLength)
-		return resp, errTrip
+var blockedCompressedUpload = regexp.MustCompile(`(?i)^(?:<[^<>]+>\s*)*(?:waf )?blocked compressed upload(?:\s*</[^<>]+>)*$`)
+var encodingErrorSeparators = strings.NewReplacer("-", " ", "_", " ", ":", " ", "'", "", `"`, "")
+
+func encodingRejectionMessage(message, encoding string) bool {
+	if blockedCompressedUpload.MatchString(message) {
+		return true
+	}
+	// Match a whole error or code, never a model name or attachment error
+	// containing e.g. "unsupported-gzip". Named encodings must match this trip.
+	message = encodingErrorSeparators.Replace(strings.ToLower(strings.TrimSuffix(message, ".")))
+	message = strings.Join(strings.Fields(message), " ")
+	switch message {
+	case "unsupported content encoding", "unsupported request encoding", "invalid content encoding",
+		"content encoding not supported", "content encoding is not supported", "request compression not supported",
+		"cannot decompress request", "cannot decompress request body", "failed to decompress request", "failed to decompress request body",
+		"unsupported content encoding " + encoding, "unsupported request encoding " + encoding, "invalid content encoding " + encoding,
+		"unsupported encoding " + encoding, "unsupported " + encoding, encoding + " not supported", encoding + " is not supported",
+		"content encoding " + encoding + " not supported", "content encoding " + encoding + " is not supported":
+		return true
+	}
+	return false
+}
+
+type requestCompressionTransport struct {
+	base       http.RoundTripper
+	mode       string
+	reporter   *UsageReporter
+	packetOnly bool
+}
+
+// WithRequestCompression applies credential compression without creating a usage
+// report. Clients wrapped by TrackHTTPClient already include this transport.
+func WithRequestCompression(client *http.Client, auth *cliproxyauth.Auth) *http.Client {
+	mode := auth.RequestCompressionMode()
+	if client == nil || mode == "" || mode == cliproxyauth.RequestCompressionNone {
+		return client
+	}
+	return requestCompressionTransport{mode: mode}.wrap(client)
+}
+
+func (t requestCompressionTransport) wrap(client *http.Client) *http.Client {
+	wrapped := *client
+	t.base = client.Transport
+	if t.base == nil {
+		t.base = http.DefaultTransport
+	}
+	wrapped.Transport = t
+	return &wrapped
+}
+
+func (t requestCompressionTransport) roundTripWithRequestCompression(req *http.Request) (*http.Response, error) {
+	if t.mode == "" || t.mode == cliproxyauth.RequestCompressionNone || !isRequestCompressionEligible(req) ||
+		(req.ContentLength >= 0 && req.ContentLength < requestCompressionMinBytes) {
+		return t.executeSingleTrip(req, 0)
 	}
 
-	mode := ""
-	if t.reporter != nil {
-		mode = t.reporter.requestCompressionMode
-	}
-	if mode == "" || mode == cliproxyauth.RequestCompressionNone || !isRequestCompressionEligible(req) {
-		resp, _, errTrip := t.executeSingleTrip(req)
-		t.reporter.timing.recordRequestCompression("", 0, req.ContentLength)
-		return resp, errTrip
+	auto := t.mode == cliproxyauth.RequestCompressionAuto
+	candidates := []string{t.mode}
+	var endpointKey string
+	var cached bool
+	if auto {
+		endpointKey = requestCompressionEndpointKey(req.URL)
+		var encoding string
+		encoding, cached = defaultRequestCompressionCache.get(req.Context(), endpointKey)
+		switch {
+		case encoding == cliproxyauth.RequestCompressionNone:
+			return t.executeSingleTrip(req, 0)
+		case cached:
+			candidates = []string{encoding}
+		default:
+			candidates = []string{cliproxyauth.RequestCompressionZstd, cliproxyauth.RequestCompressionGzip}
+		}
 	}
 
-	// Fast-path skip when known Content-Length is below the compression threshold.
-	if req.ContentLength >= 0 && req.ContentLength < requestCompressionMinBytes {
-		resp, _, errTrip := t.executeSingleTrip(req)
-		t.reporter.timing.recordRequestCompression("", 0, req.ContentLength)
-		return resp, errTrip
-	}
-
-	rawBody, errRead := io.ReadAll(req.Body)
+	raw, errRead := io.ReadAll(req.Body)
 	_ = req.Body.Close()
 	if errRead != nil {
 		return nil, errRead
 	}
-	if len(rawBody) < requestCompressionMinBytes {
-		plainReq := buildAttemptRequest(req, rawBody, "")
-		resp, _, errTrip := t.executeSingleTrip(plainReq)
-		t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-		return resp, errTrip
-	}
-
-	switch mode {
-	case cliproxyauth.RequestCompressionZstd, cliproxyauth.RequestCompressionGzip:
-		return t.roundTripForcedCompression(req, rawBody, mode)
-	case cliproxyauth.RequestCompressionAuto:
-		return t.roundTripAutoCompression(req, rawBody)
-	default:
-		plainReq := buildAttemptRequest(req, rawBody, "")
-		resp, _, errTrip := t.executeSingleTrip(plainReq)
-		t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-		return resp, errTrip
-	}
-}
-
-func (t usageTTFTRoundTripper) roundTripForcedCompression(req *http.Request, rawBody []byte, encoding string) (*http.Response, error) {
-	compressed, ok := compressRequestBody(rawBody, encoding)
-	if !ok {
-		plainReq := buildAttemptRequest(req, rawBody, "")
-		resp, _, errTrip := t.executeSingleTrip(plainReq)
-		t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-		return resp, errTrip
-	}
-	attemptReq := buildAttemptRequest(req, compressed, encoding)
-	resp, _, errTrip := t.executeSingleTrip(attemptReq)
-	t.reporter.timing.recordRequestCompression(encoding, int64(len(rawBody)), int64(len(compressed)))
-	return resp, errTrip
-}
-
-func (t usageTTFTRoundTripper) roundTripAutoCompression(req *http.Request, rawBody []byte) (*http.Response, error) {
-	ctx := req.Context()
-	endpointKey := requestCompressionEndpointKey(req.URL)
-	if cached, hit := defaultRequestCompressionCache.get(ctx, endpointKey); hit {
-		if cached == cliproxyauth.RequestCompressionNone {
-			plainReq := buildAttemptRequest(req, rawBody, "")
-			resp, _, errTrip := t.executeSingleTrip(plainReq)
-			t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-			return resp, errTrip
-		}
-		return t.roundTripCachedCompression(req, rawBody, endpointKey, cached)
-	}
-
-	// Cache miss: optimistic ladder zstd -> gzip -> plaintext (identity).
-	for _, candidate := range []string{cliproxyauth.RequestCompressionZstd, cliproxyauth.RequestCompressionGzip} {
-		compressed, ok := compressRequestBody(rawBody, candidate)
+	for _, encoding := range candidates {
+		compressed, ok := compressRequestBody(raw, encoding)
 		if !ok {
-			// Incompressible payload: send plaintext without polluting the capability cache.
-			plainReq := buildAttemptRequest(req, rawBody, "")
-			resp, _, errTrip := t.executeSingleTrip(plainReq)
-			t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-			return resp, errTrip
+			// Incompressible payloads reveal nothing about endpoint capabilities.
+			return t.executeSingleTrip(buildAttemptRequest(req, raw, ""), 0)
 		}
-
-		attemptReq := buildAttemptRequest(req, compressed, candidate)
-		resp, trip, errTrip := t.executeSingleTrip(attemptReq)
-		if errTrip != nil {
-			if !shouldFallbackOnTransportError(ctx, trip, errTrip) {
-				t.reporter.timing.recordRequestCompression(candidate, int64(len(rawBody)), int64(len(compressed)))
-				return nil, errTrip
-			}
-			continue
+		attempt := buildAttemptRequest(req, compressed, encoding)
+		resp, errTrip := t.executeSingleTrip(attempt, int64(len(raw)))
+		if errTrip != nil || !auto {
+			return resp, errTrip
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			defaultRequestCompressionCache.set(ctx, endpointKey, candidate)
-			t.reporter.timing.recordRequestCompression(candidate, int64(len(rawBody)), int64(len(compressed)))
+			if !cached {
+				defaultRequestCompressionCache.set(endpointKey, encoding)
+			}
 			return resp, nil
 		}
-		if !shouldProbeFallbackOnStatus(resp.StatusCode) {
-			t.reporter.timing.recordRequestCompression(candidate, int64(len(rawBody)), int64(len(compressed)))
+		if req.Context().Err() != nil || !t.encodingRejected(resp, encoding) {
 			return resp, nil
 		}
 		discardAndCloseBody(resp.Body)
 	}
 
-	plainReq := buildAttemptRequest(req, rawBody, "")
-	resp, _, errTrip := t.executeSingleTrip(plainReq)
-	t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-	if errTrip == nil && resp != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		defaultRequestCompressionCache.set(ctx, endpointKey, cliproxyauth.RequestCompressionNone)
+	// All attempted encodings were rejected. Cache identity only on success.
+	resp, errTrip := t.executeSingleTrip(buildAttemptRequest(req, raw, ""), 0)
+	if errTrip == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		defaultRequestCompressionCache.set(endpointKey, cliproxyauth.RequestCompressionNone)
 	}
 	return resp, errTrip
-}
-
-func (t usageTTFTRoundTripper) roundTripCachedCompression(req *http.Request, rawBody []byte, endpointKey, cachedEncoding string) (*http.Response, error) {
-	ctx := req.Context()
-	compressed, ok := compressRequestBody(rawBody, cachedEncoding)
-	if !ok {
-		plainReq := buildAttemptRequest(req, rawBody, "")
-		resp, _, errTrip := t.executeSingleTrip(plainReq)
-		t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-		return resp, errTrip
-	}
-
-	attemptReq := buildAttemptRequest(req, compressed, cachedEncoding)
-	resp, trip, errTrip := t.executeSingleTrip(attemptReq)
-	if errTrip != nil {
-		if !shouldFallbackOnTransportError(ctx, trip, errTrip) {
-			t.reporter.timing.recordRequestCompression(cachedEncoding, int64(len(rawBody)), int64(len(compressed)))
-			return nil, errTrip
-		}
-	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		t.reporter.timing.recordRequestCompression(cachedEncoding, int64(len(rawBody)), int64(len(compressed)))
-		return resp, nil
-	} else if !shouldCachedEncodingFallbackOnResponse(resp) {
-		t.reporter.timing.recordRequestCompression(cachedEncoding, int64(len(rawBody)), int64(len(compressed)))
-		return resp, nil
-	} else {
-		discardAndCloseBody(resp.Body)
-	}
-
-	// One-shot plaintext fallback for cached encoding rejections (e.g. large-body gateway limits).
-	plainReq := buildAttemptRequest(req, rawBody, "")
-	plainResp, _, plainErr := t.executeSingleTrip(plainReq)
-	t.reporter.timing.recordRequestCompression("", 0, int64(len(rawBody)))
-	if plainErr == nil && plainResp != nil && plainResp.StatusCode >= 200 && plainResp.StatusCode < 300 {
-		defaultRequestCompressionCache.set(ctx, endpointKey, cliproxyauth.RequestCompressionNone)
-	}
-	return plainResp, plainErr
 }
