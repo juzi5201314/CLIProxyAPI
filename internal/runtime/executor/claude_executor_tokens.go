@@ -74,9 +74,7 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	sanitizeClaudeMessagesForClaudeUpstreamWithDebugDoc(ctx, doc, baseModel, helps.APIKeyModelIsCompat(req))
 	applyClaudePreservedThinkingBindingDoc(doc)
 	stripPromptCacheOptionsDoc(doc)
-	finalize := helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth)
-	ctx = helps.WithPayloadFinalizer(ctx, finalize)
-	helps.FinalizePayloadDoc(ctx, doc)
+	helps.NewPayloadFinalizerWithoutServiceTier(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth).FinalizeDoc(doc)
 	body = doc.Bytes()
 	if errValidate := validateClaudeTokenCountRequest(body); errValidate != nil {
 		return cliproxyexecutor.Response{}, errValidate
@@ -260,9 +258,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	// Runs on the finished body: payload rules can rewrite model and messages
 	// long after translation, so an earlier check would not describe the request
 	// that is about to be sent.
-	finalize := helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth)
-	ctx = helps.WithPayloadFinalizer(ctx, finalize)
-	helps.FinalizePayloadDoc(ctx, doc)
+	helps.NewPayloadFinalizerWithoutServiceTier(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth).FinalizeDoc(doc)
 	// Convert final configured betas to headers without changing business semantics.
 	extraBetas, _ := extractAndRemoveBetasDoc(doc)
 	// Claude Code 2.1.220's beta.messages.countTokens() always appends this beta.
@@ -297,6 +293,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	})
 
 	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient = helps.WithRequestCompression(httpClient, auth)
 	resp, err := doClaudeUpstreamRequest(httpClient, httpReq)
 	if err != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, err)

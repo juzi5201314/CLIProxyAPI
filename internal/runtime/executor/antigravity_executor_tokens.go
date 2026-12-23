@@ -83,6 +83,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 
 	base := resolveAntigravityRequestBaseURL(auth)
 	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient = helps.WithRequestCompression(httpClient, auth)
 
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -99,8 +100,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 		requestURL.WriteString(url.QueryEscape(opts.Alt))
 	}
 
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "request", originalTranslatedForPayload, req, opts, auth))
-	helps.FinalizePayloadDoc(ctx, doc)
+	helps.NewPayloadFinalizerWithoutServiceTier(e.cfg, e.Identifier(), baseModel, to.String(), "request", originalTranslatedForPayload, req, opts, auth).FinalizeDoc(doc)
 	payload = doc.Bytes()
 	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), bytes.NewReader(payload))
 	if errReq != nil {
