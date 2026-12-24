@@ -19,17 +19,19 @@ func TestRequestCompressionAutoDoesNotReplayAmbiguousFailures(t *testing.T) {
 	const target = "https://images.test/v1/images/generations"
 	payload := largeJSONPayload(4096)
 	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
-		err    error
+		name       string
+		status     int
+		body       string
+		err        error
+		invalidRaw bool
 	}{
 		{name: "eof-after-upload", err: io.EOF},
 		{name: "reset-after-upload", err: io.ErrUnexpectedEOF},
 		{name: "gateway", status: 502, body: "upstream disconnected"},
 		{name: "empty", status: 400},
-		{name: "invalid-json", status: 400, body: `{"error":"invalid json"}`},
+		{name: "invalid-json-raw-invalid", status: 400, body: `{"error":"invalid json"}`, invalidRaw: true},
 		{name: "invalid-input", status: 400, body: `{"error":"failed to decode image"}`},
+		{name: "bad-decode-detail", status: 400, body: `{"error":"failed to decode request body: invalid image"}`},
 		{name: "header-mentioned", status: 400, body: `{"error":"missing field", "headers":{"content-encoding":"zstd"}}`},
 		{name: "echoed-model", status: 400, body: `{"error":{"message":"Unknown model: unsupported-gzip"}}`},
 		{name: "bad-attachment", status: 400, body: `{"error":"invalid gzip file in attachment"}`},
@@ -48,13 +50,17 @@ func TestRequestCompressionAutoDoesNotReplayAmbiguousFailures(t *testing.T) {
 					wantEncoding = "gzip"
 					defaultRequestCompressionCache.lru.Set(target, requestCompressionCacheEntry{Encoding: wantEncoding, UpdatedAt: time.Now()})
 				}
+				reqPayload := payload
+				if tc.invalidRaw {
+					reqPayload = []byte(`{"broken": "` + strings.Repeat("a", 4096))
+				}
 				var calls int
 				reporter := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
 				client := reporter.TrackHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 					calls++
 					body, enc, errRead := decodeIncomingRequestBody(t, req)
 					_ = req.Body.Close()
-					if errRead != nil || enc != wantEncoding || !bytes.Equal(body, payload) {
+					if errRead != nil || enc != wantEncoding || !bytes.Equal(body, reqPayload) {
 						t.Fatalf("upload %d: encoding=%q, err=%v", calls, enc, errRead)
 					}
 					if tc.err != nil {
@@ -62,7 +68,7 @@ func TestRequestCompressionAutoDoesNotReplayAmbiguousFailures(t *testing.T) {
 					}
 					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
 				})})
-				req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, target, bytes.NewReader(payload))
+				req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, target, bytes.NewReader(reqPayload))
 				req.Header.Set("Content-Type", "application/json")
 				resp, err := client.Do(req)
 				if !errors.Is(err, tc.err) {
@@ -119,7 +125,7 @@ func TestRequestCompressionPeekPreservesReadError(t *testing.T) {
 	body := io.MultiReader(strings.NewReader(partial), iotest.ErrReader(io.ErrUnexpectedEOF))
 	resp := &http.Response{StatusCode: 400, Body: io.NopCloser(body)}
 	transport := requestCompressionTransport{mode: "auto"}
-	if transport.encodingRejected(resp, "zstd") {
+	if transport.encodingRejected(resp, "zstd", nil) != encodingRejectionNone {
 		t.Fatal("partial error response must not permit replay")
 	}
 	got, err := io.ReadAll(resp.Body)
@@ -251,5 +257,166 @@ func TestWithRequestCompressionDoesNotModifySharedClient(t *testing.T) {
 	postJSON(t, client, target, payload)
 	if !slices.Equal(seen, []string{"gzip", ""}) {
 		t.Fatalf("encodings = %q, want [gzip, identity]", seen)
+	}
+}
+
+func TestRequestCompressionAutoFallsBackOnJSONParseAndMalformedBodyErrors(t *testing.T) {
+	payload := largeJSONPayload(4096)
+	for _, tc := range []struct {
+		name         string
+		rejectZstd   string
+		rejectGzip   string
+		wantSeen     []string
+		wantCached   string
+		wantNextSeen string
+	}{
+		{
+			name:         "fireworks-zstd-json-parse-error-falls-back-to-gzip",
+			rejectZstd:   `{"error":{"message":"Unable to parse request body as JSON","param":null,"code":"BAD_REQUEST","type":"error"}}`,
+			wantSeen:     []string{"zstd", "gzip"},
+			wantCached:   "gzip",
+			wantNextSeen: "gzip",
+		},
+		{
+			name:         "invalid-json-falls-back-to-plaintext",
+			rejectZstd:   `{"error":"invalid json"}`,
+			rejectGzip:   `{"error":"invalid json"}`,
+			wantSeen:     []string{"zstd", "gzip", ""},
+			wantCached:   "none",
+			wantNextSeen: "",
+		},
+		{
+			name:         "fireworks-malformed-gzip-body-falls-back-to-plaintext",
+			rejectZstd:   `{"error":{"message":"Unable to parse request body as JSON","code":"BAD_REQUEST","type":"error"}}`,
+			rejectGzip:   `{"error":{"message":"Malformed gzip request body","code":"BAD_REQUEST","type":"error"}}`,
+			wantSeen:     []string{"zstd", "gzip", ""},
+			wantCached:   "none",
+			wantNextSeen: "",
+		},
+		{
+			name:         "go-json-parser-magic-byte-error",
+			rejectZstd:   `{"error":{"message":"invalid character '(' looking for beginning of value"}}`,
+			wantSeen:     []string{"zstd", "gzip"},
+			wantCached:   "gzip",
+			wantNextSeen: "gzip",
+		},
+		{
+			name:         "parser-detail-error-after-colon",
+			rejectZstd:   `{"error":"failed to parse request body: invalid utf-8"}`,
+			wantSeen:     []string{"zstd", "gzip"},
+			wantCached:   "gzip",
+			wantNextSeen: "gzip",
+		},
+		{
+			name:         "mismatched-encoding-name-does-not-skip-gzip-error",
+			rejectZstd:   `{"error":{"message":"Malformed gzip request body"}}`,
+			wantSeen:     []string{"zstd"},
+			wantCached:   "",
+			wantNextSeen: "zstd",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ResetRequestCompressionCache()
+			t.Cleanup(ResetRequestCompressionCache)
+			target := "https://example.test/v1/chat/completions/" + tc.name
+			var seen []string
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				enc := req.Header.Get("Content-Encoding")
+				seen = append(seen, enc)
+				_ = req.Body.Close()
+				if enc == "zstd" && tc.rejectZstd != "" {
+					return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(tc.rejectZstd))}, nil
+				}
+				if enc == "gzip" && tc.rejectGzip != "" {
+					return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(tc.rejectGzip))}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+			})}
+			r1 := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
+			postJSON(t, r1.TrackHTTPClient(client), target, payload)
+			if !slices.Equal(seen, tc.wantSeen) {
+				t.Fatalf("first request attempts = %q, want %q", seen, tc.wantSeen)
+			}
+			entry, hit := defaultRequestCompressionCache.lru.Get(target)
+			if tc.wantCached == "" {
+				if hit {
+					t.Fatalf("unexpected cached entry %+v", entry)
+				}
+			} else if !hit || entry.Encoding != tc.wantCached {
+				t.Fatalf("cached entry = %+v (hit=%v), want %q", entry, hit, tc.wantCached)
+			}
+			seen = nil
+			r2 := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
+			postJSON(t, r2.TrackHTTPClient(client), target, payload)
+			if !slices.Equal(seen, []string{tc.wantNextSeen}) {
+				t.Fatalf("second request attempts = %q, want [%q]", seen, tc.wantNextSeen)
+			}
+		})
+	}
+}
+
+func TestRequestCompressionCachedZstdStepsDownToGzipAndUpdatesCache(t *testing.T) {
+	ResetRequestCompressionCache()
+	now := time.Date(2026, 12, 23, 16, 57, 37, 0, time.UTC)
+	defaultRequestCompressionCache.setClock(func() time.Time { return now })
+	t.Cleanup(func() {
+		defaultRequestCompressionCache.setClock(nil)
+		ResetRequestCompressionCache()
+	})
+
+	const target = "https://api.fireworks.ai/inference/v1/chat/completions"
+	payload := largeJSONPayload(4096)
+	var rejectZstd bool
+	var seen []string
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		enc := req.Header.Get("Content-Encoding")
+		seen = append(seen, enc)
+		_ = req.Body.Close()
+		if rejectZstd && enc == "zstd" {
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"Unable to parse request body as JSON","code":"BAD_REQUEST","type":"error"}}`)),
+			}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})}
+
+	// Initially latch zstd.
+	r1 := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
+	resp1, _ := postJSON(t, r1.TrackHTTPClient(client), target, payload)
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("resp1 status = %d, want 200", resp1.StatusCode)
+	}
+
+	// Upstream starts rejecting zstd with a JSON parse 400: step down to gzip and refresh cache.
+	rejectZstd = true
+	seen = nil
+	r2 := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
+	resp2, _ := postJSON(t, r2.TrackHTTPClient(client), target, payload)
+	if resp2.StatusCode != http.StatusOK || !slices.Equal(seen, []string{"zstd", "gzip"}) {
+		t.Fatalf("resp2 status = %d, seen = %q; want 200 and [zstd gzip]", resp2.StatusCode, seen)
+	}
+	if entry, hit := defaultRequestCompressionCache.lru.Get(target); !hit || entry.Encoding != "gzip" {
+		t.Fatalf("cache after step-down = %+v (hit=%v), want gzip", entry, hit)
+	}
+
+	// Next request uses gzip directly.
+	seen = nil
+	r3 := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
+	resp3, _ := postJSON(t, r3.TrackHTTPClient(client), target, payload)
+	if resp3.StatusCode != http.StatusOK || !slices.Equal(seen, []string{"gzip"}) {
+		t.Fatalf("resp3 status = %d, seen = %q; want 200 and [gzip]", resp3.StatusCode, seen)
+	}
+
+	// After 24h TTL expiry, re-probe zstd -> Fireworks 400 -> cleanly re-latch gzip.
+	now = now.Add(requestCompressionCacheTTL + time.Second)
+	seen = nil
+	r4 := newCompressionTestReporter(cliproxyauth.RequestCompressionAuto)
+	resp4, _ := postJSON(t, r4.TrackHTTPClient(client), target, payload)
+	if resp4.StatusCode != http.StatusOK || !slices.Equal(seen, []string{"zstd", "gzip"}) {
+		t.Fatalf("resp4 after TTL status = %d, seen = %q; want 200 and [zstd gzip]", resp4.StatusCode, seen)
+	}
+	if entry, hit := defaultRequestCompressionCache.lru.Get(target); !hit || entry.Encoding != "gzip" {
+		t.Fatalf("cache after TTL re-probe = %+v (hit=%v), want gzip", entry, hit)
 	}
 }
