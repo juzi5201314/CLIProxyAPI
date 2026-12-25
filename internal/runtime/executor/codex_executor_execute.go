@@ -199,28 +199,12 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		return resp, errSession
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
-	httpReq, upstreamBody, err := e.cacheHelperDoc(ctx, from, url, req, doc, auth, opts.Headers)
-	if err != nil {
-		return resp, err
-	}
-	if errFinal := sessionInstructions.CheckFinal(upstreamBody); errFinal != nil {
-		return resp, errFinal
-	}
-	body = upstreamBody
-	upstreamModel := strings.TrimSpace(doc.Get("model").String())
-	if upstreamModel != "" && upstreamModel != baseModel {
-		reporter.SetUpstreamModel(upstreamModel)
-	}
-	reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
-	prepareHeaders := func(request *http.Request) {
+	enableRotation := e.rotateSessionOnTurnLimit(auth)
+	prepareAttemptHeaders := func(request *http.Request, model string, payload []byte) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyCodexRoutingHint(ctx, request.Header, auth, upstreamModel, upstreamBody, opts.Headers)
-		applyModelHeaderOverrides(ctx, request.Header, upstreamModel, e.cfg, auth, opts.Headers)
+		applyCodexRoutingHint(ctx, request.Header, auth, model, payload, opts.Headers)
+		applyModelHeaderOverrides(ctx, request.Header, model, e.cfg, auth, opts.Headers)
 		alignCodexContentEncoding(request)
-	}
-	prepareHeaders(httpReq)
-	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
-		return resp, errValidate
 	}
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -228,165 +212,217 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
-		Method:    http.MethodPost,
-		Headers:   httpReq.Header.Clone(),
-		Body:      sessionInstructions.LogBody(upstreamBody),
-		Provider:  e.Identifier(),
-		AuthID:    authID,
-		AuthLabel: authLabel,
-		AuthType:  authType,
-		AuthValue: authValue,
-	})
-	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, reporter, prepareHeaders, nil)
-	if err != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, err)
-		return resp, err
-	}
-	defer func() {
+	var rotation *helps.CodexSessionRotationState
+	attemptDoc := doc
+	for {
+		httpReq, upstreamBody, nextRotation, errBuild := e.buildCodexHTTPRequest(ctx, from, url, req, attemptDoc, auth, enableRotation, rotation, prepareAttemptHeaders, opts.Headers)
+		if errBuild != nil {
+			return resp, errBuild
+		}
+		rotation = nextRotation
+		if enableRotation && rotation != nil && !rotation.RecordFingerprint(helps.CodexSessionRotationFingerprint(httpReq.Header, upstreamBody)) {
+			return resp, err
+		}
+		if errFinal := sessionInstructions.CheckFinal(upstreamBody); errFinal != nil {
+			return resp, errFinal
+		}
+		body = upstreamBody
+		upstreamModel := strings.TrimSpace(attemptDoc.Get("model").String())
+		if upstreamModel != "" && upstreamModel != baseModel {
+			reporter.SetUpstreamModel(upstreamModel)
+		}
+		reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
+		if errValidate := helps.ValidateCodexHostedImageGenerationDoc(attemptDoc, httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
+			return resp, errValidate
+		}
+		helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+			URL:       url,
+			Method:    http.MethodPost,
+			Headers:   httpReq.Header.Clone(),
+			Body:      sessionInstructions.LogBody(upstreamBody),
+			Provider:  e.Identifier(),
+			AuthID:    authID,
+			AuthLabel: authLabel,
+			AuthType:  authType,
+			AuthValue: authValue,
+		})
+		prepareHeaders := func(request *http.Request) {
+			prepareAttemptHeaders(request, upstreamModel, upstreamBody)
+			if rotation != nil && rotation.UsingRotation {
+				helps.ApplyCodexSessionRotationHeaders(request.Header, rotation.Origin, rotation.ActiveID)
+			}
+		}
+		httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
+		httpClient = reporter.TrackHTTPClient(httpClient)
+		httpResp, errDo := doCodexRequest(httpClient, httpReq, upstreamBody, reporter, prepareHeaders, nil)
+		if errDo != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+			return resp, errDo
+		}
+		helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+			b, errRead := io.ReadAll(httpResp.Body)
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("codex executor: close response body error: %v", errClose)
+			}
+			helps.AppendAPIResponseChunk(ctx, e.cfg, b)
+			if errRead != nil {
+				helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+			}
+			if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, b); errClearReplay != nil {
+				return resp, errClearReplay
+			}
+			helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+			err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
+			if enableRotation && ctx.Err() == nil {
+				if nextID, ok := rotation.PrepareRetry(httpResp.StatusCode, b); ok {
+					helps.LogWithRequestID(ctx).Infof("codex executor: rotating session id after upstream 400 session turn limit (auth_id=%s, rotated=%t)", authID, nextID != "")
+					attemptDoc = ojson.NewDoc(rotation.PreFinalizeBody)
+					continue
+				}
+			}
+			return resp, err
+		}
+		data, errRead := io.ReadAll(httpResp.Body)
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
-	}()
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, errRead := io.ReadAll(httpResp.Body)
-		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
-		if errRead != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
-		}
-		if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, b); errClearReplay != nil {
-			return resp, errClearReplay
-		}
-		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
-		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
-		return resp, err
-	}
-	data, errRead := io.ReadAll(httpResp.Body)
-	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 
-	events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
-	outputItemsByIndex := make(map[int64][]byte)
-	var outputItemsFallback [][]byte
-	sawOutputDelta := false
-	for events.Scan() {
-		line := events.Bytes()
-		if !bytes.HasPrefix(line, dataTag) {
-			continue
-		}
-
-		eventData := bytes.TrimSpace(line[5:])
-		eventData = helps.RestoreCodexMultiAgentV2Response(eventData, optimizeMultiAgentV2)
-		reporter.ObserveResponseModel(eventData)
-		eventType := ojson.GetBytesNoCopy(eventData, "type").String()
-
-		if helps.HasMeaningfulCodexOutputDelta(eventData) {
-			sawOutputDelta = true
-		}
-
-		if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(eventData, e.modelLevelCooling()); ok {
-			if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
-				if detail, hasDetail := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); hasDetail {
-					reporter.PublishFailureWithDetail(ctx, detail, errClearReplay)
-				}
-				return resp, errClearReplay
-			}
-			err = streamErr
-			if detail, hasDetail := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); hasDetail {
-				reporter.PublishFailureWithDetail(ctx, detail, err)
-			}
-			return resp, err
-		}
-
-		if eventType == "response.output_item.done" {
-			itemResult := ojson.GetBytesNoCopy(eventData, "item")
-			if !itemResult.Exists() || itemResult.Type != ojson.JSON {
+		events := helps.NewCodexSSEScanner(ctx, bytes.NewReader(data), len(data)+1)
+		outputItemsByIndex := make(map[int64][]byte)
+		var outputItemsFallback [][]byte
+		sawOutputDelta := false
+		retryWithNewSession := false
+		for events.Scan() {
+			line := events.Bytes()
+			if !bytes.HasPrefix(line, dataTag) {
 				continue
 			}
-			outputIndexResult := ojson.GetBytesNoCopy(eventData, "output_index")
-			if outputIndexResult.Exists() {
-				outputItemsByIndex[outputIndexResult.Int()] = []byte(itemResult.Raw)
-			} else {
-				outputItemsFallback = append(outputItemsFallback, []byte(itemResult.Raw))
+
+			eventData := bytes.TrimSpace(line[5:])
+			eventData = helps.RestoreCodexMultiAgentV2Response(eventData, optimizeMultiAgentV2)
+			reporter.ObserveResponseModel(eventData)
+			eventType := ojson.GetBytesNoCopy(eventData, "type").String()
+
+			if helps.HasMeaningfulCodexOutputDelta(eventData) {
+				sawOutputDelta = true
 			}
-			continue
-		}
 
-		if eventType != "response.completed" && eventType != "response.incomplete" {
-			continue
-		}
-
-		if helps.IsCodexTerminalEmptyIncomplete(eventData, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
-			err = newCodexEmptyIncompleteStreamError()
-			if detail, hasDetail := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); hasDetail {
-				reporter.PublishFailureWithDetail(ctx, detail, err)
-			}
-			return resp, err
-		}
-
-		completedData := patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
-		if eventType == "response.completed" {
-			cacheCodexReasoningReplayFromCompleted(replayScope, completedData)
-		}
-
-		var param any
-		out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, body, completedData, &param)
-		if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
-			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
-		}
-		detail, hasDetail := helps.ParseCodexUsageWithOutputItems(completedData, outputItemsByIndex, outputItemsFallback)
-		if responseFormat == sdktranslator.FormatOpenAIResponse {
-			out = helps.EnsureResponsesUsageDetails(out)
-		}
-		if summaryState := codexCompactionSummaryStateFromContext(ctx); summaryState != nil {
-			if eventType == "response.incomplete" {
-				err = statusErr{code: http.StatusBadGateway, msg: "compaction summary response status is \"incomplete\", want \"completed\""}
-				if hasDetail {
-					reporter.PublishFailureWithDetail(ctx, detail, err)
-				} else {
-					reporter.PublishFailure(ctx, err)
+			if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(eventData, e.modelLevelCooling()); ok {
+				if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
+					if detail, hasDetail := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); hasDetail {
+						reporter.PublishFailureWithDetail(ctx, detail, errClearReplay)
+					}
+					return resp, errClearReplay
 				}
-				return cliproxyexecutor.Response{}, err
-			}
-			compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(summaryState.baseModel, out)
-			if errBuild != nil {
-				err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
-				if hasDetail {
-					reporter.PublishFailureWithDetail(ctx, detail, err)
-				} else {
-					reporter.PublishFailure(ctx, err)
+				err = streamErr
+				if enableRotation && ctx.Err() == nil {
+					if _, okRotate := rotation.PrepareRetry(streamErr.StatusCode(), terminalBody); okRotate {
+						helps.LogWithRequestID(ctx).Infof("codex executor: rotating session id after terminal 400 session turn limit (auth_id=%s)", authID)
+						attemptDoc = ojson.NewDoc(rotation.PreFinalizeBody)
+						retryWithNewSession = true
+						break
+					}
 				}
-				return cliproxyexecutor.Response{}, err
+				if detail, hasDetail := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); hasDetail {
+					reporter.PublishFailureWithDetail(ctx, detail, err)
+				}
+				return resp, err
+			}
+
+			if eventType == "response.output_item.done" {
+				itemResult := ojson.GetBytesNoCopy(eventData, "item")
+				if !itemResult.Exists() || itemResult.Type != ojson.JSON {
+					continue
+				}
+				outputIndexResult := ojson.GetBytesNoCopy(eventData, "output_index")
+				if outputIndexResult.Exists() {
+					outputItemsByIndex[outputIndexResult.Int()] = []byte(itemResult.Raw)
+				} else {
+					outputItemsFallback = append(outputItemsFallback, []byte(itemResult.Raw))
+				}
+				continue
+			}
+
+			if eventType != "response.completed" && eventType != "response.incomplete" {
+				continue
+			}
+
+			if helps.IsCodexTerminalEmptyIncomplete(eventData, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
+				err = newCodexEmptyIncompleteStreamError()
+				if detail, hasDetail := helps.ParseCodexUsageWithOutputItems(eventData, outputItemsByIndex, outputItemsFallback); hasDetail {
+					reporter.PublishFailureWithDetail(ctx, detail, err)
+				}
+				return resp, err
+			}
+
+			completedData := patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
+			if eventType == "response.completed" {
+				cacheCodexReasoningReplayFromCompleted(replayScope, completedData)
+			}
+
+			var param any
+			out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, body, completedData, &param)
+			if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
+				return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+			}
+			detail, hasDetail := helps.ParseCodexUsageWithOutputItems(completedData, outputItemsByIndex, outputItemsFallback)
+			if responseFormat == sdktranslator.FormatOpenAIResponse {
+				out = helps.EnsureResponsesUsageDetails(out)
+			}
+			if summaryState := codexCompactionSummaryStateFromContext(ctx); summaryState != nil {
+				if eventType == "response.incomplete" {
+					err = statusErr{code: http.StatusBadGateway, msg: "compaction summary response status is \"incomplete\", want \"completed\""}
+					if hasDetail {
+						reporter.PublishFailureWithDetail(ctx, detail, err)
+					} else {
+						reporter.PublishFailure(ctx, err)
+					}
+					return cliproxyexecutor.Response{}, err
+				}
+				compactedPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(summaryState.baseModel, out)
+				if errBuild != nil {
+					err = statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
+					if hasDetail {
+						reporter.PublishFailureWithDetail(ctx, detail, err)
+					} else {
+						reporter.PublishFailure(ctx, err)
+					}
+					return cliproxyexecutor.Response{}, err
+				}
+				if hasDetail {
+					reporter.Publish(ctx, detail)
+				} else {
+					reporter.EnsurePublished(ctx)
+				}
+				publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
+				rotation.RecordSuccess()
+				resp = cliproxyexecutor.Response{Payload: compactedPayload, Headers: httpResp.Header.Clone()}
+				return resp, nil
 			}
 			if hasDetail {
 				reporter.Publish(ctx, detail)
-			} else {
-				reporter.EnsurePublished(ctx)
 			}
 			publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
-			resp = cliproxyexecutor.Response{Payload: compactedPayload, Headers: httpResp.Header.Clone()}
+			rotation.RecordSuccess()
+			resp = cliproxyexecutor.Response{Payload: out, Incomplete: eventType == "response.incomplete", Headers: httpResp.Header.Clone()}
 			return resp, nil
 		}
-		if hasDetail {
-			reporter.Publish(ctx, detail)
+		if retryWithNewSession {
+			continue
 		}
-		publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, completedData, outputItemsByIndex, outputItemsFallback)
-		resp = cliproxyexecutor.Response{Payload: out, Incomplete: eventType == "response.incomplete", Headers: httpResp.Header.Clone()}
-		return resp, nil
-	}
-	if errRead != nil {
-		if errCtx := ctx.Err(); errCtx != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, errCtx)
-			err = errCtx
-			return resp, err
+		if errRead != nil {
+			if errCtx := ctx.Err(); errCtx != nil {
+				helps.RecordAPIResponseError(ctx, e.cfg, errCtx)
+				err = errCtx
+				return resp, err
+			}
+			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		}
-		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+		err = newCodexIncompleteStreamError()
+		return resp, err
 	}
-	err = newCodexIncompleteStreamError()
-	return resp, err
 }
 
 func (e *CodexExecutor) executeCodexResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
@@ -490,75 +526,102 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 
 	helps.StripCodexSessionInstructionMarker(doc, from)
 	url := strings.TrimSuffix(baseURL, "/") + "/responses/compact"
-	httpReq, upstreamBody, err := e.cacheHelperDoc(ctx, from, url, req, doc, auth, opts.Headers)
-	if err != nil {
-		return resp, err
-	}
-	body = upstreamBody
-	reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
-	prepareHeaders := func(request *http.Request) {
+	enableRotation := e.rotateSessionOnTurnLimit(auth)
+	prepareAttemptHeaders := func(request *http.Request, model string, payload []byte) {
 		applyCodexHeaders(request, auth, apiKey, false, e.cfg, opts.Headers)
-		applyCodexRoutingHint(ctx, request.Header, auth, baseModel, upstreamBody, opts.Headers)
-		applyModelHeaderOverrides(ctx, request.Header, baseModel, e.cfg, auth, opts.Headers)
+		applyCodexRoutingHint(ctx, request.Header, auth, model, payload, opts.Headers)
+		applyModelHeaderOverrides(ctx, request.Header, model, e.cfg, auth, opts.Headers)
 		alignCodexContentEncoding(request)
 	}
-	prepareHeaders(httpReq)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
-		Method:    http.MethodPost,
-		Headers:   httpReq.Header.Clone(),
-		Body:      upstreamBody,
-		Provider:  e.Identifier(),
-		AuthID:    authID,
-		AuthLabel: authLabel,
-		AuthType:  authType,
-		AuthValue: authValue,
-	})
-	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, reporter, prepareHeaders, nil)
-	if err != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, err)
-		return resp, err
-	}
-	defer func() {
+	var rotation *helps.CodexSessionRotationState
+	attemptDoc := doc
+	for {
+		httpReq, upstreamBody, nextRotation, errBuild := e.buildCodexHTTPRequest(ctx, from, url, req, attemptDoc, auth, enableRotation, rotation, prepareAttemptHeaders, opts.Headers)
+		if errBuild != nil {
+			return resp, errBuild
+		}
+		rotation = nextRotation
+		if enableRotation && rotation != nil && !rotation.RecordFingerprint(helps.CodexSessionRotationFingerprint(httpReq.Header, upstreamBody)) {
+			return resp, err
+		}
+		body = upstreamBody
+		upstreamModel := strings.TrimSpace(attemptDoc.Get("model").String())
+		if upstreamModel == "" {
+			upstreamModel = baseModel
+		}
+		reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
+		helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+			URL:       url,
+			Method:    http.MethodPost,
+			Headers:   httpReq.Header.Clone(),
+			Body:      upstreamBody,
+			Provider:  e.Identifier(),
+			AuthID:    authID,
+			AuthLabel: authLabel,
+			AuthType:  authType,
+			AuthValue: authValue,
+		})
+		prepareHeaders := func(request *http.Request) {
+			prepareAttemptHeaders(request, upstreamModel, upstreamBody)
+			if rotation != nil && rotation.UsingRotation {
+				helps.ApplyCodexSessionRotationHeaders(request.Header, rotation.Origin, rotation.ActiveID)
+			}
+		}
+		httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
+		httpClient = reporter.TrackHTTPClient(httpClient)
+		httpResp, errDo := doCodexRequest(httpClient, httpReq, upstreamBody, reporter, prepareHeaders, nil)
+		if errDo != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+			return resp, errDo
+		}
+		helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+			b, errRead := io.ReadAll(httpResp.Body)
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("codex executor: close response body error: %v", errClose)
+			}
+			helps.AppendAPIResponseChunk(ctx, e.cfg, b)
+			if errRead != nil {
+				helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+			}
+			helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+			err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
+			if enableRotation && ctx.Err() == nil {
+				if _, ok := rotation.PrepareRetry(httpResp.StatusCode, b); ok {
+					helps.LogWithRequestID(ctx).Infof("codex executor: rotating session id after compact 400 session turn limit (auth_id=%s)", authID)
+					attemptDoc = ojson.NewDoc(rotation.PreFinalizeBody)
+					continue
+				}
+			}
+			return resp, err
+		}
+		data, errRead := io.ReadAll(httpResp.Body)
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
 		}
-	}()
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, errRead := io.ReadAll(httpResp.Body)
-		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 		if errRead != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+			return resp, errRead
 		}
-		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
-		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, b, e.modelLevelCooling())
-		return resp, err
+		upstreamData := helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)
+		var param any
+		out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, body, upstreamData, &param)
+		if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
+			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+		}
+		reporter.Publish(ctx, helps.ParseOpenAIUsage(upstreamData))
+		if responseFormat == sdktranslator.FormatOpenAIResponse {
+			out = helps.EnsureResponsesUsageDetails(out)
+		}
+		rotation.RecordSuccess()
+		resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
+		return resp, nil
 	}
-	data, err := io.ReadAll(httpResp.Body)
-	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
-	if err != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, err)
-		return resp, err
-	}
-	upstreamData := helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)
-	var param any
-	out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, originalPayload, body, upstreamData, &param)
-	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
-		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
-	}
-	reporter.Publish(ctx, helps.ParseOpenAIUsage(upstreamData))
-	if responseFormat == sdktranslator.FormatOpenAIResponse {
-		out = helps.EnsureResponsesUsageDetails(out)
-	}
-	resp = cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}
-	return resp, nil
 }

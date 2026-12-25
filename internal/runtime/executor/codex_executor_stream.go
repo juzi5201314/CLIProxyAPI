@@ -127,28 +127,12 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, errSession
 	}
 	url := strings.TrimSuffix(baseURL, "/") + "/responses"
-	httpReq, upstreamBody, err := e.cacheHelperDoc(ctx, from, url, req, doc, auth, opts.Headers)
-	if err != nil {
-		return nil, err
-	}
-	if errFinal := sessionInstructions.CheckFinal(upstreamBody); errFinal != nil {
-		return nil, errFinal
-	}
-	body = upstreamBody
-	upstreamModel := strings.TrimSpace(doc.Get("model").String())
-	if upstreamModel != "" && upstreamModel != baseModel {
-		reporter.SetUpstreamModel(upstreamModel)
-	}
-	reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
-	prepareHeaders := func(request *http.Request) {
+	enableRotation := e.rotateSessionOnTurnLimit(auth)
+	prepareAttemptHeaders := func(request *http.Request, model string, payload []byte) {
 		applyCodexHeaders(request, auth, apiKey, true, e.cfg, opts.Headers)
-		applyCodexRoutingHint(ctx, request.Header, auth, upstreamModel, upstreamBody, opts.Headers)
-		applyModelHeaderOverrides(ctx, request.Header, upstreamModel, e.cfg, auth, opts.Headers)
+		applyCodexRoutingHint(ctx, request.Header, auth, model, payload, opts.Headers)
+		applyModelHeaderOverrides(ctx, request.Header, model, e.cfg, auth, opts.Headers)
 		alignCodexContentEncoding(request)
-	}
-	prepareHeaders(httpReq)
-	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
-		return nil, errValidate
 	}
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -156,271 +140,346 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
-	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
-		Method:    http.MethodPost,
-		Headers:   httpReq.Header.Clone(),
-		Body:      sessionInstructions.LogBody(upstreamBody),
-		Provider:  e.Identifier(),
-		AuthID:    authID,
-		AuthLabel: authLabel,
-		AuthType:  authType,
-		AuthValue: authValue,
-	})
-
-	httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
 	buffering := e.cfg != nil && e.cfg.Codex.StreamBootstrapBuffering
 	var bootstrapTimeout time.Duration
-	var bootstrapStart time.Time
 	if buffering {
 		bootstrapTimeout = e.cfg.Codex.StreamBootstrapTimeoutDuration()
 	}
-	// Start the bootstrap clock at response headers, before decoding may read body bytes.
-	responseReady := func(response *http.Response) {
-		if buffering && response.StatusCode >= 200 && response.StatusCode < 300 {
-			bootstrapStart = nowCodexBootstrap()
-		}
-	}
-	httpResp, err := doCodexRequest(httpClient, httpReq, upstreamBody, reporter, prepareHeaders, responseReady)
-	if err != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, err)
-		return nil, err
-	}
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		data, readErr := io.ReadAll(httpResp.Body)
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("codex executor: close response body error: %v", errClose)
-		}
-		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
-		if readErr != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, readErr)
-			return nil, readErr
-		}
-		if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, data); errClearReplay != nil {
-			return nil, errClearReplay
-		}
-		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
-		err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, data, e.modelLevelCooling())
-		return nil, err
-	}
 
-	bufferedFrames := 0
-	bufferedBytes := 0
-	budgetExhausted := false
-	exhaustedReason := ""
-
-	scanner := helps.NewCodexSSEScanner(ctx, httpResp.Body, 52_428_800) // 50MB
-	scanner.SetOnLine(func(rawLine []byte) {
-		helps.AppendAPIResponseChunk(ctx, e.cfg, rawLine)
-	})
-	if buffering {
-		scanner.SetBudgetChecker(func(line []byte, heldLines, heldBytes int) bool {
-			timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
-			if bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout {
-				budgetExhausted = true
-				exhaustedReason = "time budget"
-				return true
-			}
-			if bufferedFrames+heldLines >= codexBootstrapMaxBufferedFrames {
-				budgetExhausted = true
-				exhaustedReason = "frame budget"
-				return true
-			}
-			if bufferedBytes+heldBytes >= codexBootstrapMaxBufferedBytes {
-				budgetExhausted = true
-				exhaustedReason = "byte budget"
-				return true
-			}
-			return false
-		})
-	}
-	claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+	var rotation *helps.CodexSessionRotationState
+	attemptDoc := doc
+	var httpResp *http.Response
+	var scanner *helps.CodexSSEScanner
+	var claudeInputTokens *helps.ClaudeInputTokenState
 	var param any
-	outputItemsByIndex := make(map[int64][]byte)
+	var outputItemsByIndex map[int64][]byte
 	var outputItemsFallback [][]byte
-
 	var bufferedChunks [][]byte
 	var initialChunks [][]byte
-	streamStarted := false
-	immediateTerminal := false
-	immediateIncomplete := false
-	// bootstrapTerminalErr holds a non-overload terminal failure seen while buffering. It is
-	// delivered as an in-stream chunk after the buffered handshake so downstream behaviour stays
-	// identical to the unbuffered path instead of silently turning into a credential failover.
 	var bootstrapTerminalErr error
+	var immediateTerminal bool
+	var immediateIncomplete bool
+	var sawOutputDelta bool
+
+	for {
+		httpReq, upstreamBody, nextRotation, errBuild := e.buildCodexHTTPRequest(ctx, from, url, req, attemptDoc, auth, enableRotation, rotation, prepareAttemptHeaders, opts.Headers)
+		if errBuild != nil {
+			return nil, errBuild
+		}
+		rotation = nextRotation
+		if enableRotation && rotation != nil && !rotation.RecordFingerprint(helps.CodexSessionRotationFingerprint(httpReq.Header, upstreamBody)) {
+			return nil, err
+		}
+		if errFinal := sessionInstructions.CheckFinal(upstreamBody); errFinal != nil {
+			return nil, errFinal
+		}
+		body = upstreamBody
+		upstreamModel := strings.TrimSpace(attemptDoc.Get("model").String())
+		if upstreamModel != "" && upstreamModel != baseModel {
+			reporter.SetUpstreamModel(upstreamModel)
+		}
+		reporter.SetTranslatedReasoningEffort(upstreamBody, to.String())
+		if errValidate := helps.ValidateCodexHostedImageGenerationDoc(attemptDoc, httpReq.Header, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
+			return nil, errValidate
+		}
+		helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+			URL:       url,
+			Method:    http.MethodPost,
+			Headers:   httpReq.Header.Clone(),
+			Body:      sessionInstructions.LogBody(upstreamBody),
+			Provider:  e.Identifier(),
+			AuthID:    authID,
+			AuthLabel: authLabel,
+			AuthType:  authType,
+			AuthValue: authValue,
+		})
+		prepareHeaders := func(request *http.Request) {
+			prepareAttemptHeaders(request, upstreamModel, upstreamBody)
+			if rotation != nil && rotation.UsingRotation {
+				helps.ApplyCodexSessionRotationHeaders(request.Header, rotation.Origin, rotation.ActiveID)
+			}
+		}
+
+		httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
+		httpClient = reporter.TrackHTTPClientRoundTripOnly(httpClient)
+		var bootstrapStart time.Time
+		// Start the bootstrap clock at response headers, before decoding may read body bytes.
+		responseReady := func(response *http.Response) {
+			if buffering && response.StatusCode >= 200 && response.StatusCode < 300 {
+				bootstrapStart = nowCodexBootstrap()
+			}
+		}
+		var errDo error
+		httpResp, errDo = doCodexRequest(httpClient, httpReq, upstreamBody, reporter, prepareHeaders, responseReady)
+		if errDo != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+			return nil, errDo
+		}
+		helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+		if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+			data, readErr := io.ReadAll(httpResp.Body)
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("codex executor: close response body error: %v", errClose)
+			}
+			helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+			if readErr != nil {
+				helps.RecordAPIResponseError(ctx, e.cfg, readErr)
+				return nil, readErr
+			}
+			if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, data); errClearReplay != nil {
+				return nil, errClearReplay
+			}
+			helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
+			err = newCodexStatusErrWithHeadersAndCooling(httpResp.StatusCode, httpResp.Header, data, e.modelLevelCooling())
+			if enableRotation && ctx.Err() == nil {
+				if _, ok := rotation.PrepareRetry(httpResp.StatusCode, data); ok {
+					helps.LogWithRequestID(ctx).Infof("codex executor: rotating session id after stream 400 session turn limit (auth_id=%s)", authID)
+					attemptDoc = ojson.NewDoc(rotation.PreFinalizeBody)
+					continue
+				}
+			}
+			return nil, err
+		}
+
+		bufferedFrames := 0
+		bufferedBytes := 0
+		budgetExhausted := false
+		exhaustedReason := ""
+
+		scanner = helps.NewCodexSSEScanner(ctx, httpResp.Body, 52_428_800) // 50MB
+		scanner.SetOnLine(func(rawLine []byte) {
+			helps.AppendAPIResponseChunk(ctx, e.cfg, rawLine)
+		})
+		if buffering {
+			scanner.SetBudgetChecker(func(line []byte, heldLines, heldBytes int) bool {
+				timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
+				if bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout {
+					budgetExhausted = true
+					exhaustedReason = "time budget"
+					return true
+				}
+				if bufferedFrames+heldLines >= codexBootstrapMaxBufferedFrames {
+					budgetExhausted = true
+					exhaustedReason = "frame budget"
+					return true
+				}
+				if bufferedBytes+heldBytes >= codexBootstrapMaxBufferedBytes {
+					budgetExhausted = true
+					exhaustedReason = "byte budget"
+					return true
+				}
+				return false
+			})
+		}
+		claudeInputTokens = helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+		param = nil
+		outputItemsByIndex = make(map[int64][]byte)
+		outputItemsFallback = nil
+
+		bufferedChunks = nil
+		initialChunks = nil
+		streamStarted := false
+		immediateTerminal = false
+		immediateIncomplete = false
+		// bootstrapTerminalErr holds a non-overload terminal failure seen while buffering. It is
+		// delivered as an in-stream chunk after the buffered handshake so downstream behaviour stays
+		// identical to the unbuffered path instead of silently turning into a credential failover.
+		bootstrapTerminalErr = nil
+
+		closeBootstrapBody := func() {
+			if errClose := httpResp.Body.Close(); errClose != nil {
+				log.Errorf("codex executor: close response body error: %v", errClose)
+			}
+		}
+
+		sawOutputDelta = false
+		retryWithNewSession := false
+		if buffering {
+			for scanner.Scan() {
+				line := scanner.Bytes()
+				if budgetExhausted {
+					helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhaustedReason, bufferedFrames, bufferedBytes, nowCodexBootstrap().Sub(bootstrapStart))
+					initialChunks = nil
+					streamStarted = true
+					break
+				}
+				var translatedLine []byte
+				isHandshake := false
+				terminalSuccess := false
+
+				if transformed, ok := grokbuild.TransformKeepaliveSSELine(line, isGrokClient); ok {
+					translatedLine = transformed
+					isHandshake = true
+				} else if bytes.HasPrefix(line, dataTag) {
+					data := bytes.TrimSpace(line[5:])
+					data = helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)
+					observeCodexTokenEvent(reporter, data)
+					translatedLine = append([]byte("data: "), data...)
+					eventType := ojson.GetBytesNoCopy(data, "type").String()
+					if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(data, e.modelLevelCooling()); ok {
+						closeBootstrapBody()
+						if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
+							helps.RecordAPIResponseError(ctx, e.cfg, errClearReplay)
+							reporter.PublishFailure(ctx, errClearReplay)
+							return nil, errClearReplay
+						}
+						if enableRotation && ctx.Err() == nil {
+							if _, okRotate := rotation.PrepareRetry(streamErr.StatusCode(), terminalBody); okRotate {
+								err = streamErr
+								helps.LogWithRequestID(ctx).Infof("codex executor: rotating session id after buffered terminal 400 session turn limit (auth_id=%s)", authID)
+								attemptDoc = ojson.NewDoc(rotation.PreFinalizeBody)
+								retryWithNewSession = true
+								break
+							}
+						}
+						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+						reporter.PublishFailure(ctx, streamErr)
+						if isCodexOverloadBootstrapFailure(terminalBody) {
+							timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
+							timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
+							if !timeoutReached {
+								// Transient capacity rejection smuggled into an HTTP 200 stream. Fail the
+								// attempt before the downstream headers are committed so the conductor can
+								// transparently retry on another credential, and report the status the
+								// upstream refused to put on the wire.
+								helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d buffered lines, failing over", bufferedFrames)
+								if streamErr.StatusCode() == http.StatusTooManyRequests && streamErr.RetryAfter() != nil {
+									return nil, streamErr
+								}
+								return nil, newCodexBootstrapOverloadErrWithRetryAfter(terminalBody, streamErr.RetryAfter())
+							}
+							helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d lines / %v, time budget exhausted; delivering in-stream", bufferedFrames, timeSinceStart)
+						}
+						bootstrapTerminalErr = streamErr
+						break
+					}
+					if helps.HasMeaningfulCodexOutputDelta(data) {
+						sawOutputDelta = true
+					}
+					if helps.IsCodexTerminalEmptyIncomplete(data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
+						closeBootstrapBody()
+						streamErr := newCodexEmptyIncompleteStreamError()
+						helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+						reporter.PublishFailure(ctx, streamErr)
+						// Not an overload rejection, so it keeps its in-stream delivery: flush what is
+						// held and hand the error downstream, matching the websocket executor and the
+						// contract that only overload and rate-limit rejections fail the attempt over.
+						// The conductor commits a stream once it has seen a payload, so this only takes
+						// effect for downstream formats that render the held frames into a chunk.
+						bootstrapTerminalErr = streamErr
+						break
+					}
+					if isCodexBootstrapBufferableEvent(eventType, data) {
+						isHandshake = true
+					}
+					switch eventType {
+					case "response.output_item.done":
+						collectCodexOutputItemDone(data, outputItemsByIndex, &outputItemsFallback)
+					case "response.completed", "response.incomplete", "response.done":
+						terminalSuccess = true
+						immediateIncomplete = eventType == "response.incomplete"
+						data = normalizeCodexWebsocketCompletion(data)
+						if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok {
+							reporter.Publish(ctx, detail)
+						} else {
+							reporter.EnsurePublished(ctx)
+						}
+						publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, data, outputItemsByIndex, outputItemsFallback)
+						if !preserveNativeOutput {
+							data = patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
+						}
+						if eventType == "response.completed" || eventType == "response.done" {
+							cacheCodexReasoningReplayFromCompleted(replayScope, data)
+						}
+						translatedLine = append([]byte("data: "), data...)
+					}
+				} else {
+					// Lines that are not data: frames - SSE comments, event:, id:, retry: and the blank
+					// separator - carry no event to check against the allow-list, so they are held with
+					// the frame they belong to. They spend the same budgets.
+					// Non-data lines also need owned storage before translation can retain them.
+					translatedLine = bytes.Clone(line)
+					isHandshake = true
+				}
+
+				chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
+				if isHandshake && !terminalSuccess {
+					rawLineCount := scanner.RawLines()
+					frameBytes := scanner.RawBytes()
+					for i := range chunks {
+						frameBytes += len(chunks[i])
+					}
+					timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
+					timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
+					totalFrames := bufferedFrames + scanner.HeldLines() + rawLineCount
+					totalBytes := bufferedBytes + scanner.HeldBytes() + frameBytes
+					if !timeoutReached && totalFrames <= codexBootstrapMaxBufferedFrames && totalBytes <= codexBootstrapMaxBufferedBytes {
+						bufferedFrames += rawLineCount
+						bufferedBytes += frameBytes
+						bufferedChunks = append(bufferedChunks, chunks...)
+						continue
+					}
+					exhausted := "frame budget"
+					if timeoutReached {
+						exhausted = "time budget"
+					} else if totalFrames > codexBootstrapMaxBufferedFrames {
+						exhausted = "frame budget"
+					} else {
+						exhausted = "byte budget"
+					}
+					helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhausted, bufferedFrames, bufferedBytes, timeSinceStart)
+				}
+
+				initialChunks = chunks
+				streamStarted = true
+				if terminalSuccess {
+					immediateTerminal = true
+				}
+				break
+			}
+			if retryWithNewSession {
+				continue
+			}
+			scanner.SetBudgetChecker(nil)
+
+			if !streamStarted && bootstrapTerminalErr == nil {
+				closeBootstrapBody()
+				if errScan := scanner.Err(); errScan != nil {
+					// A cancelled downstream request must not be recorded as an upstream failure or
+					// penalise the credential; mirror the unbuffered goroutine's guard.
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					helps.RecordAPIResponseError(ctx, e.cfg, errScan)
+					reporter.PublishFailure(ctx, errScan)
+					return nil, errScan
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if len(bufferedChunks) == 0 && len(initialChunks) == 0 {
+					emptyErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before first payload"}
+					helps.RecordAPIResponseError(ctx, e.cfg, emptyErr)
+					reporter.PublishFailure(ctx, emptyErr)
+					closedCh := make(chan cliproxyexecutor.StreamChunk)
+					close(closedCh)
+					return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: closedCh}, nil
+				}
+				streamErr := newCodexIncompleteStreamError()
+				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+				reporter.PublishFailure(ctx, streamErr)
+				return nil, streamErr
+			}
+		}
+		break
+	}
+	if bootstrapTerminalErr == nil {
+		rotation.RecordSuccess()
+	}
 
 	closeBootstrapBody := func() {
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("codex executor: close response body error: %v", errClose)
-		}
-	}
-
-	sawOutputDelta := false
-	if buffering {
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if budgetExhausted {
-				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhaustedReason, bufferedFrames, bufferedBytes, nowCodexBootstrap().Sub(bootstrapStart))
-				initialChunks = nil
-				streamStarted = true
-				break
-			}
-			var translatedLine []byte
-			isHandshake := false
-			terminalSuccess := false
-
-			if transformed, ok := grokbuild.TransformKeepaliveSSELine(line, isGrokClient); ok {
-				translatedLine = transformed
-				isHandshake = true
-			} else if bytes.HasPrefix(line, dataTag) {
-				data := bytes.TrimSpace(line[5:])
-				data = helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)
-				observeCodexTokenEvent(reporter, data)
-				translatedLine = append([]byte("data: "), data...)
-				eventType := ojson.GetBytesNoCopy(data, "type").String()
-				if streamErr, terminalBody, ok := codexTerminalFailureErrWithCooling(data, e.modelLevelCooling()); ok {
-					closeBootstrapBody()
-					if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
-						helps.RecordAPIResponseError(ctx, e.cfg, errClearReplay)
-						reporter.PublishFailure(ctx, errClearReplay)
-						return nil, errClearReplay
-					}
-					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-					reporter.PublishFailure(ctx, streamErr)
-					if isCodexOverloadBootstrapFailure(terminalBody) {
-						timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
-						timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
-						if !timeoutReached {
-							// Transient capacity rejection smuggled into an HTTP 200 stream. Fail the
-							// attempt before the downstream headers are committed so the conductor can
-							// transparently retry on another credential, and report the status the
-							// upstream refused to put on the wire.
-							helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d buffered lines, failing over", bufferedFrames)
-							if streamErr.StatusCode() == http.StatusTooManyRequests && streamErr.RetryAfter() != nil {
-								return nil, streamErr
-							}
-							return nil, newCodexBootstrapOverloadErrWithRetryAfter(terminalBody, streamErr.RetryAfter())
-						}
-						helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d lines / %v, time budget exhausted; delivering in-stream", bufferedFrames, timeSinceStart)
-					}
-					bootstrapTerminalErr = streamErr
-					break
-				}
-				if helps.HasMeaningfulCodexOutputDelta(data) {
-					sawOutputDelta = true
-				}
-				if helps.IsCodexTerminalEmptyIncomplete(data, len(outputItemsByIndex)+len(outputItemsFallback), sawOutputDelta) {
-					closeBootstrapBody()
-					streamErr := newCodexEmptyIncompleteStreamError()
-					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-					reporter.PublishFailure(ctx, streamErr)
-					// Not an overload rejection, so it keeps its in-stream delivery: flush what is
-					// held and hand the error downstream, matching the websocket executor and the
-					// contract that only overload and rate-limit rejections fail the attempt over.
-					// The conductor commits a stream once it has seen a payload, so this only takes
-					// effect for downstream formats that render the held frames into a chunk.
-					bootstrapTerminalErr = streamErr
-					break
-				}
-				if isCodexBootstrapBufferableEvent(eventType, data) {
-					isHandshake = true
-				}
-				switch eventType {
-				case "response.output_item.done":
-					collectCodexOutputItemDone(data, outputItemsByIndex, &outputItemsFallback)
-				case "response.completed", "response.incomplete", "response.done":
-					terminalSuccess = true
-					immediateIncomplete = eventType == "response.incomplete"
-					data = normalizeCodexWebsocketCompletion(data)
-					if detail, ok := helps.ParseCodexUsageWithOutputItems(data, outputItemsByIndex, outputItemsFallback); ok {
-						reporter.Publish(ctx, detail)
-					} else {
-						reporter.EnsurePublished(ctx)
-					}
-					publishCodexImageToolUsageWithOutputItems(ctx, reporter, body, data, outputItemsByIndex, outputItemsFallback)
-					if !preserveNativeOutput {
-						data = patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
-					}
-					if eventType == "response.completed" || eventType == "response.done" {
-						cacheCodexReasoningReplayFromCompleted(replayScope, data)
-					}
-					translatedLine = append([]byte("data: "), data...)
-				}
-			} else {
-				// Lines that are not data: frames - SSE comments, event:, id:, retry: and the blank
-				// separator - carry no event to check against the allow-list, so they are held with
-				// the frame they belong to. They spend the same budgets.
-				// Non-data lines also need owned storage before translation can retain them.
-				translatedLine = bytes.Clone(line)
-				isHandshake = true
-			}
-
-			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
-			if isHandshake && !terminalSuccess {
-				rawLineCount := scanner.RawLines()
-				frameBytes := scanner.RawBytes()
-				for i := range chunks {
-					frameBytes += len(chunks[i])
-				}
-				timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
-				timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
-				totalFrames := bufferedFrames + scanner.HeldLines() + rawLineCount
-				totalBytes := bufferedBytes + scanner.HeldBytes() + frameBytes
-				if !timeoutReached && totalFrames <= codexBootstrapMaxBufferedFrames && totalBytes <= codexBootstrapMaxBufferedBytes {
-					bufferedFrames += rawLineCount
-					bufferedBytes += frameBytes
-					bufferedChunks = append(bufferedChunks, chunks...)
-					continue
-				}
-				exhausted := "frame budget"
-				if timeoutReached {
-					exhausted = "time budget"
-				} else if totalFrames > codexBootstrapMaxBufferedFrames {
-					exhausted = "frame budget"
-				} else {
-					exhausted = "byte budget"
-				}
-				helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap %s exhausted after %d lines / %d bytes / %v, releasing stream without overload probing", exhausted, bufferedFrames, bufferedBytes, timeSinceStart)
-			}
-
-			initialChunks = chunks
-			streamStarted = true
-			if terminalSuccess {
-				immediateTerminal = true
-			}
-			break
-		}
-		scanner.SetBudgetChecker(nil)
-
-		if !streamStarted && bootstrapTerminalErr == nil {
-			closeBootstrapBody()
-			if errScan := scanner.Err(); errScan != nil {
-				// A cancelled downstream request must not be recorded as an upstream failure or
-				// penalise the credential; mirror the unbuffered goroutine's guard.
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-				reporter.PublishFailure(ctx, errScan)
-				return nil, errScan
-			}
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if len(bufferedChunks) == 0 && len(initialChunks) == 0 {
-				emptyErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before first payload"}
-				helps.RecordAPIResponseError(ctx, e.cfg, emptyErr)
-				reporter.PublishFailure(ctx, emptyErr)
-				closedCh := make(chan cliproxyexecutor.StreamChunk)
-				close(closedCh)
-				return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: closedCh}, nil
-			}
-			streamErr := newCodexIncompleteStreamError()
-			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
-			reporter.PublishFailure(ctx, streamErr)
-			return nil, streamErr
 		}
 	}
 

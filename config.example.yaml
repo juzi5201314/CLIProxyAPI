@@ -848,6 +848,8 @@ upstream:
 #           #   enabled: false                # opt this key out while the group stays pooled
 #           disable-codex-cloaking: false # optional: true disables cloaking; OAuth provider settings do not apply here
 #           alpha-search: false # optional: allow this key to serve /v1/alpha/search via base-url + /alpha/search
+#           rotate-session-on-turn-limit: false # optional: enable automatic session ID rotation on third-party Codex turn/call limits (smart HTTP 400 fallback included)
+#           rotate-session-max-turns: 0 # optional: proactively rotate after N successful (2xx) upstream requests per session ID (0 = smart HTTP 400 fallback only)
 #           websockets: false # optional: use upstream WS for downstream WebSocket requests
 #           # Forward ordinary HTTP/SSE generation over Codex Responses WS.
 #           # Independent of websockets; no HTTP fallback on upgrade failures.

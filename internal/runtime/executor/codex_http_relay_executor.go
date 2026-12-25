@@ -91,13 +91,13 @@ func codexWebsocketRelayEnabled(auth *cliproxyauth.Auth) bool {
 	return err == nil && enabled
 }
 
-func (e *CodexAutoExecutor) acquireHTTPRelay(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*helps.CodexRelayLease[*codexHTTPRelaySession], cliproxyexecutor.Options, error) {
+func (e *CodexAutoExecutor) acquireHTTPRelay(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*helps.CodexRelayLease[*codexHTTPRelaySession], cliproxyexecutor.Options, *helps.CodexSessionRotationState, error) {
 	var settings config.CodexWebsocketRelayConfig
 	if e.httpExec.cfg != nil {
 		settings = e.httpExec.cfg.Codex.WebsocketRelay
 	}
 	if _, err := settings.Policy(); err != nil {
-		return nil, opts, err
+		return nil, opts, nil, err
 	}
 	caller := metadataString(opts.Metadata, cliproxyexecutor.CallerScopeMetadataKey)
 	if caller == "" {
@@ -127,27 +127,48 @@ func (e *CodexAutoExecutor) acquireHTTPRelay(ctx context.Context, auth *cliproxy
 	configKey := codexRelayConfigKey(e.httpExec.cfg, *entry)
 	key := ""
 	providerID := uuid.NewString()
+	token, baseURL := codexCredsForRequest(ctx, auth, opts.Headers)
 	if caller != "" && identity != "" {
 		custom := (&http.Request{Header: make(http.Header)}).WithContext(ctx)
 		util.ApplyCustomHeadersFromAttrs(custom, auth.Attributes, opts.Headers)
-		token, baseURL := codexCredsForRequest(ctx, auth, opts.Headers)
 		raw, err := json.Marshal([]any{caller, identity, auth.ID, configKey, token, baseURL, custom.Header, executionProxyURL(ctx, e.httpExec.cfg, auth), req.Model, opts.SourceFormat.String()})
 		if err != nil {
-			return nil, opts, err
+			return nil, opts, nil, err
 		}
 		key = codexRelayDigest(raw)
 		providerID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(key)).String()
+	}
+	var rotation *helps.CodexSessionRotationState
+	if e.httpExec.rotateSessionOnTurnLimit(auth) {
+		originKey := ""
+		if key != "" {
+			originKey = "relay:" + key
+		}
+		origin := helps.CodexSessionRotationOrigin{
+			Key:          originKey,
+			PrimaryValue: providerID,
+		}
+		scope := helps.CodexSessionRotationScope(auth, baseURL, token)
+		rotation = helps.NewCodexSessionRotationState(helps.GlobalCodexSessionRotator, scope, origin, nil, e.httpExec.rotateSessionMaxTurns(auth))
 	}
 	lease, err := e.relayPool.Acquire(ctx, key, auth.ID, func() *codexHTTPRelaySession {
 		lifetime, cancel := context.WithCancel(context.Background())
 		return &codexHTTPRelaySession{id: "codex-http-relay:" + uuid.NewString(), identity: providerID, configKey: configKey, executor: e.wsExec, lifetime: lifetime, cancel: cancel}
 	})
 	if err != nil {
-		return nil, opts, err
+		return nil, opts, nil, err
+	}
+	if rotation != nil && rotation.UsingRotation {
+		if lease.Value.identity != rotation.ActiveID {
+			e.wsExec.CloseExecutionSession(lease.Value.id)
+			lease.Value.identity = rotation.ActiveID
+		}
+	} else if rotation != nil {
+		rotation.ActiveID = lease.Value.identity
 	}
 	opts.Metadata = maps.Clone(opts.Metadata)
 	opts.EnsureMetadata()[cliproxyexecutor.ExecutionSessionMetadataKey] = lease.Value.id
-	return lease, opts, nil
+	return lease, opts, rotation, nil
 }
 
 func (e *CodexAutoExecutor) relayTurn(s *codexHTTPRelaySession) *helps.CodexRelayTurn {
@@ -160,7 +181,7 @@ func (e *CodexAutoExecutor) relayTurn(s *codexHTTPRelaySession) *helps.CodexRela
 }
 
 func (e *CodexAutoExecutor) executeHTTPRelay(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	lease, opts, err := e.acquireHTTPRelay(ctx, auth, req, opts)
+	lease, opts, rotation, err := e.acquireHTTPRelay(ctx, auth, req, opts)
 	if err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
@@ -177,34 +198,69 @@ func (e *CodexAutoExecutor) executeHTTPRelay(ctx context.Context, auth *cliproxy
 	}()
 	turn := e.relayTurn(lease.Value)
 	defer turn.Stop()
-	for attempt := 0; ; attempt++ {
-		resp, errExecute := e.wsExec.Execute(helps.WithCodexRelayTurn(ctx, turn), auth, req, opts)
-		if errExecute != nil && attempt == 0 && turn.ReferenceRejected && ctx.Err() == nil {
+	attemptCtx := helps.WithCodexRelayTurn(ctx, turn)
+	if rotation != nil && rotation.UsingRotation {
+		attemptCtx = helps.WithCodexSessionRotationIdentity(attemptCtx, turn.Identity)
+	}
+	refRetried := false
+	for {
+		resp, errExecute := e.wsExec.Execute(attemptCtx, auth, req, opts)
+		if errExecute != nil && !refRetried && turn.ReferenceRejected && ctx.Err() == nil {
 			e.wsExec.CloseExecutionSession(lease.Value.id)
-			turn.AllowDelta = false
+			turn.AllowDelta, refRetried = false, true
 			continue
 		}
+		if errExecute != nil && rotation != nil && ctx.Err() == nil {
+			if nextID, ok := rotation.PrepareRetryError(errExecute); ok {
+				e.wsExec.CloseExecutionSession(lease.Value.id)
+				turn.Identity = nextID
+				turn.AllowDelta = false
+				lease.Value.identity = nextID
+				attemptCtx = helps.WithCodexSessionRotationIdentity(helps.WithCodexRelayTurn(ctx, turn), nextID)
+				continue
+			}
+		}
 		healthy = errExecute == nil && turn.Completed && ctx.Err() == nil
+		if healthy {
+			rotation.RecordSuccess()
+		}
 		resp.Headers = codexRelayResponseHeaders(resp.Headers)
 		return resp, errExecute
 	}
 }
 
 func (e *CodexAutoExecutor) streamHTTPRelay(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	lease, opts, err := e.acquireHTTPRelay(ctx, auth, req, opts)
+	lease, opts, rotation, err := e.acquireHTTPRelay(ctx, auth, req, opts)
 	if err != nil {
 		return nil, err
 	}
 	turn := e.relayTurn(lease.Value)
 	streamCtx, cancelRequest := context.WithCancel(helps.WithCodexRelayTurn(ctx, turn))
+	if rotation != nil && rotation.UsingRotation {
+		streamCtx = helps.WithCodexSessionRotationIdentity(streamCtx, turn.Identity)
+	}
 	stop := context.AfterFunc(lease.Value.lifetime, cancelRequest)
 	cancel := func() { stop(); cancelRequest() }
-	result, err := e.wsExec.ExecuteStream(streamCtx, auth, req, opts)
+	var result *cliproxyexecutor.StreamResult
 	retried := false
-	if err != nil && turn.ReferenceRejected && ctx.Err() == nil {
-		e.wsExec.CloseExecutionSession(lease.Value.id)
-		turn.AllowDelta, retried = false, true
+	for {
 		result, err = e.wsExec.ExecuteStream(streamCtx, auth, req, opts)
+		if err != nil && !retried && turn.ReferenceRejected && ctx.Err() == nil {
+			e.wsExec.CloseExecutionSession(lease.Value.id)
+			turn.AllowDelta, retried = false, true
+			continue
+		}
+		if err != nil && rotation != nil && ctx.Err() == nil {
+			if nextID, ok := rotation.PrepareRetryError(err); ok {
+				e.wsExec.CloseExecutionSession(lease.Value.id)
+				turn.Identity = nextID
+				turn.AllowDelta = false
+				lease.Value.identity = nextID
+				streamCtx = helps.WithCodexSessionRotationIdentity(streamCtx, nextID)
+				continue
+			}
+		}
+		break
 	}
 	if err != nil {
 		turn.Stop()
@@ -231,11 +287,16 @@ func (e *CodexAutoExecutor) streamHTTPRelay(ctx context.Context, auth *cliproxya
 		for {
 			failed := false
 			var rejected error
+			var rotateErr error
 			for chunk := range result.Chunks {
 				if chunk.Err != nil {
 					failed = true
 					if !retried && !emitted && turn.ReferenceRejected {
 						rejected = chunk.Err
+						continue
+					}
+					if rotation != nil && !emitted && helps.IsCodexSessionTurnLimitStatusError(chunk.Err) {
+						rotateErr = chunk.Err
 						continue
 					}
 				}
@@ -265,7 +326,34 @@ func (e *CodexAutoExecutor) streamHTTPRelay(ctx context.Context, auth *cliproxya
 				}
 				return
 			}
+			if rotateErr != nil && ctx.Err() == nil {
+				if nextID, ok := rotation.PrepareRetryError(rotateErr); ok {
+					e.wsExec.CloseExecutionSession(lease.Value.id)
+					turn.Identity = nextID
+					turn.AllowDelta = false
+					lease.Value.identity = nextID
+					streamCtx = helps.WithCodexSessionRotationIdentity(streamCtx, nextID)
+					next, errRetry := e.wsExec.ExecuteStream(streamCtx, auth, req, opts)
+					if errRetry == nil {
+						result = next
+						continue
+					}
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: errRetry}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: rotateErr}:
+				case <-ctx.Done():
+				}
+				return
+			}
 			healthy = !failed && turn.Completed && ctx.Err() == nil
+			if healthy {
+				rotation.RecordSuccess()
+			}
 			return
 		}
 	}()

@@ -328,15 +328,17 @@ func TestConfigSynthesizer_CodexKeys(t *testing.T) {
 		Config: &config.Config{
 			CodexKey: []config.CodexKey{
 				{
-					APIKey:               "codex-key-123",
-					Prefix:               "dev",
-					BaseURL:              "https://api.openai.com",
-					ProxyURL:             "http://proxy.local",
-					Websockets:           true,
-					WebsocketRelay:       true,
-					AlphaSearch:          true,
-					DisableCooling:       boolPointer(true),
-					DisableCodexCloaking: boolPointer(true),
+					APIKey:                   "codex-key-123",
+					Prefix:                   "dev",
+					BaseURL:                  "https://api.openai.com",
+					ProxyURL:                 "http://proxy.local",
+					Websockets:               true,
+					WebsocketRelay:           true,
+					AlphaSearch:              true,
+					RotateSessionOnTurnLimit: true,
+					RotateSessionMaxTurns:    90,
+					DisableCooling:           boolPointer(true),
+					DisableCodexCloaking:     boolPointer(true),
 				},
 			},
 		},
@@ -370,6 +372,12 @@ func TestConfigSynthesizer_CodexKeys(t *testing.T) {
 	if auths[0].Attributes[coreauth.AttributeCodexAlphaSearch] != "true" {
 		t.Errorf("expected codex_alpha_search=true, got %s", auths[0].Attributes[coreauth.AttributeCodexAlphaSearch])
 	}
+	if auths[0].Attributes[coreauth.AttributeCodexRotateSessionOnTurnLimit] != "true" {
+		t.Errorf("expected codex_rotate_session_on_turn_limit=true, got %s", auths[0].Attributes[coreauth.AttributeCodexRotateSessionOnTurnLimit])
+	}
+	if auths[0].Attributes[coreauth.AttributeCodexRotateSessionMaxTurns] != "90" {
+		t.Errorf("expected codex_rotate_session_max_turns=90, got %s", auths[0].Attributes[coreauth.AttributeCodexRotateSessionMaxTurns])
+	}
 	if auths[0].Attributes[coreauth.AttributeCodexDisableCloaking] != "true" {
 		t.Errorf("expected codex_disable_cloaking=true, got %s", auths[0].Attributes[coreauth.AttributeCodexDisableCloaking])
 	}
@@ -383,15 +391,17 @@ func TestConfigSynthesizer_XAIKeys(t *testing.T) {
 	ctx := &SynthesisContext{
 		Config: &config.Config{
 			XAIKey: []config.XAIKey{{
-				APIKey:         "xai-key-123",
-				Prefix:         "grok",
-				BaseURL:        "https://api.x.ai/v1",
-				ProxyURL:       "http://proxy.local",
-				Websockets:     true,
-				AlphaSearch:    true,
-				DisableCooling: boolPointer(true),
-				Headers:        map[string]string{"X-Custom": "value"},
-				Models:         []config.XAIModel{{Name: "grok-4.5", Alias: "grok-latest"}},
+				APIKey:                   "xai-key-123",
+				Prefix:                   "grok",
+				BaseURL:                  "https://api.x.ai/v1",
+				ProxyURL:                 "http://proxy.local",
+				Websockets:               true,
+				AlphaSearch:              true,
+				RotateSessionOnTurnLimit: true,
+				RotateSessionMaxTurns:    90,
+				DisableCooling:           boolPointer(true),
+				Headers:                  map[string]string{"X-Custom": "value"},
+				Models:                   []config.XAIModel{{Name: "grok-4.5", Alias: "grok-latest"}},
 			}},
 		},
 		Now:         time.Now(),
@@ -417,6 +427,12 @@ func TestConfigSynthesizer_XAIKeys(t *testing.T) {
 	}
 	if _, exists := auth.Attributes[coreauth.AttributeCodexAlphaSearch]; exists {
 		t.Fatal("xAI auth unexpectedly contains codex_alpha_search")
+	}
+	if _, exists := auth.Attributes[coreauth.AttributeCodexRotateSessionOnTurnLimit]; exists {
+		t.Fatal("xAI auth unexpectedly contains codex_rotate_session_on_turn_limit")
+	}
+	if _, exists := auth.Attributes[coreauth.AttributeCodexRotateSessionMaxTurns]; exists {
+		t.Fatal("xAI auth unexpectedly contains codex_rotate_session_max_turns")
 	}
 	if auth.Attributes["base_url"] != "https://api.x.ai/v1" {
 		t.Fatalf("base_url = %q, want https://api.x.ai/v1", auth.Attributes["base_url"])

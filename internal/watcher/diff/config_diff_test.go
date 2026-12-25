@@ -264,10 +264,12 @@ func TestBuildConfigChangeDetails_ModelPrefixes(t *testing.T) {
 
 func TestBuildConfigChangeDetails_CodexAlphaSearch(t *testing.T) {
 	oldCfg := &config.Config{CodexKey: []config.CodexKey{{APIKey: "key", BaseURL: "https://codex.example.com"}}}
-	newCfg := &config.Config{CodexKey: []config.CodexKey{{APIKey: "key", BaseURL: "https://codex.example.com", AlphaSearch: true}}}
+	newCfg := &config.Config{CodexKey: []config.CodexKey{{APIKey: "key", BaseURL: "https://codex.example.com", AlphaSearch: true, RotateSessionOnTurnLimit: true, RotateSessionMaxTurns: 90}}}
 
 	changes := BuildConfigChangeDetails(oldCfg, newCfg)
 	expectContains(t, changes, "codex[0].alpha-search: false -> true")
+	expectContains(t, changes, "codex[0].rotate-session-on-turn-limit: false -> true")
+	expectContains(t, changes, "codex[0].rotate-session-max-turns: 0 -> 90")
 }
 
 func TestBuildConfigChangeDetails_CodexKey_DisableCodexCloaking(t *testing.T) {

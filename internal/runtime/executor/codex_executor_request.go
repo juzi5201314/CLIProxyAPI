@@ -146,59 +146,100 @@ func (e *CodexExecutor) cacheHelper(ctx context.Context, from sdktranslator.Form
 }
 
 func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.Format, url string, req cliproxyexecutor.Request, doc *ojson.Doc, auth *cliproxyauth.Auth, headerSets ...http.Header) (*http.Request, []byte, error) {
+	httpReq, rawJSON, _, err := e.buildCodexHTTPRequest(ctx, from, url, req, doc, auth, false, nil, nil, headerSets...)
+	return httpReq, rawJSON, err
+}
+
+func (e *CodexExecutor) buildCodexHTTPRequest(
+	ctx context.Context,
+	from sdktranslator.Format,
+	url string,
+	req cliproxyexecutor.Request,
+	doc *ojson.Doc,
+	auth *cliproxyauth.Auth,
+	enableRotation bool,
+	rotation *helps.CodexSessionRotationState,
+	prepareHeaders func(*http.Request, string, []byte),
+	headerSets ...http.Header,
+) (*http.Request, []byte, *helps.CodexSessionRotationState, error) {
 	var headers http.Header
 	if len(headerSets) > 0 {
 		headers = headerSets[0]
 	}
-	var cache helps.CodexCache
-	if sourceFormatEqual(from, sdktranslator.FormatClaude) {
-		modelName := ""
-		if doc != nil {
-			modelName = strings.TrimSpace(doc.Get("model").String())
-		}
-		if modelName == "" {
-			modelName = thinking.ParseSuffix(req.Model).ModelName
-		}
-		cached, ok, errCache := helps.ClaudeCodePromptCache(ctx, modelName, req.Payload, headers)
-		if errCache != nil {
-			return nil, nil, errCache
-		}
-		if ok {
-			cache = cached
-		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
-		promptCacheKey := ojson.GetBytesNoCopy(req.Payload, "prompt_cache_key")
-		if promptCacheKey.Exists() {
-			cache.ID = strings.Clone(promptCacheKey.String())
-		}
-	} else if sourceFormatEqual(from, sdktranslator.FormatOpenAI) {
-		if promptCacheKey := ojson.GetBytesNoCopy(req.Payload, "prompt_cache_key"); promptCacheKey.Exists() {
-			cache.ID = strings.Clone(strings.TrimSpace(promptCacheKey.String()))
+	var cacheID string
+	if rotation == nil {
+		var cache helps.CodexCache
+		if sourceFormatEqual(from, sdktranslator.FormatClaude) {
+			modelName := ""
+			if doc != nil {
+				modelName = strings.TrimSpace(doc.Get("model").String())
+			}
+			if modelName == "" {
+				modelName = thinking.ParseSuffix(req.Model).ModelName
+			}
+			cached, ok, errCache := helps.ClaudeCodePromptCache(ctx, modelName, req.Payload, headers)
+			if errCache != nil {
+				return nil, nil, nil, errCache
+			}
+			if ok {
+				cache = cached
+			}
+		} else if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+			promptCacheKey := ojson.GetBytesNoCopy(req.Payload, "prompt_cache_key")
+			if promptCacheKey.Exists() {
+				cache.ID = strings.Clone(promptCacheKey.String())
+			}
+		} else if sourceFormatEqual(from, sdktranslator.FormatOpenAI) {
+			if promptCacheKey := ojson.GetBytesNoCopy(req.Payload, "prompt_cache_key"); promptCacheKey.Exists() {
+				cache.ID = strings.Clone(strings.TrimSpace(promptCacheKey.String()))
+			}
+			if cache.ID == "" {
+				cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
+			}
+			if cache.ID == "" {
+				if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
+					cache.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+apiKey)).String()
+				}
+			}
 		}
 		if cache.ID == "" {
 			cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
 		}
-		if cache.ID == "" {
-			if apiKey := strings.TrimSpace(helps.APIKeyFromContext(ctx)); apiKey != "" {
-				cache.ID = uuid.NewSHA1(uuid.NameSpaceOID, []byte("cli-proxy-api:codex:prompt-cache:"+apiKey)).String()
+		cacheID = cache.ID
+
+		if cache.ID != "" {
+			helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cache.ID)
+		}
+		helps.SanitizeCodexInputItemIDsDoc(doc)
+		if enableRotation {
+			preFinalizeBody := []byte(nil)
+			if doc != nil {
+				preFinalizeBody = doc.Bytes()
 			}
+			headerProbe := http.Header{}
+			if cache.ID != "" {
+				headerProbe.Set("Session-Id", cache.ID)
+			}
+			if prepareHeaders != nil {
+				probeReq := (&http.Request{Method: http.MethodPost, Header: headerProbe}).WithContext(ctx)
+				prepareHeaders(probeReq, "", nil)
+			}
+			apiKey, baseURL := codexCredsForRequest(ctx, auth, headers)
+			origin := helps.ExtractCodexSessionRotationOrigin(headerProbe, doc, util.SessionIDFromContext(ctx))
+			scope := helps.CodexSessionRotationScope(auth, baseURL, apiKey)
+			rotation = helps.NewCodexSessionRotationState(helps.GlobalCodexSessionRotator, scope, origin, preFinalizeBody, e.rotateSessionMaxTurns(auth))
 		}
 	}
-	if cache.ID == "" {
-		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
+	if rotation != nil && rotation.UsingRotation {
+		helps.ApplyCodexSessionRotationBodyDoc(doc, rotation.Origin, rotation.ActiveID)
 	}
-
-	if cache.ID != "" {
-		helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", cache.ID)
-	}
-	helps.SanitizeCodexInputItemIDsDoc(doc)
 	helps.FinalizePayloadDoc(ctx, doc)
 	var rawJSON []byte
 	if doc != nil {
 		rawJSON = doc.Bytes()
 	}
 	if errMarker := helps.ValidateCodexSessionInstructionMarker(rawJSON, from); errMarker != nil {
-		return nil, nil, errMarker
+		return nil, nil, rotation, errMarker
 	}
 	wireBody := rawJSON
 	// An explicit mode belongs to the shared HTTP transport, including its auto cache and retries.
@@ -220,7 +261,7 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(wireBody))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, rotation, err
 	}
 	if len(wireBody) < len(rawJSON) {
 		httpReq.Header.Set("Content-Encoding", "zstd")
@@ -229,10 +270,22 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 	if httpReq.Header.Get("Accept-Encoding") == "" {
 		httpReq.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
 	}
-	if cache.ID != "" {
-		httpReq.Header.Set("Session-Id", cache.ID)
+	if rotation != nil && rotation.UsingRotation && rotation.ActiveID != "" {
+		httpReq.Header.Set("Session-Id", rotation.ActiveID)
+	} else if cacheID != "" {
+		httpReq.Header.Set("Session-Id", cacheID)
 	}
-	return httpReq, rawJSON, nil
+	if prepareHeaders != nil {
+		upstreamModel := ""
+		if doc != nil {
+			upstreamModel = strings.TrimSpace(doc.Get("model").String())
+		}
+		prepareHeaders(httpReq, upstreamModel, rawJSON)
+		if rotation != nil && rotation.UsingRotation {
+			helps.ApplyCodexSessionRotationHeaders(httpReq.Header, rotation.Origin, rotation.ActiveID)
+		}
+	}
+	return httpReq, rawJSON, rotation, nil
 }
 
 // alignCodexContentEncoding inspects a replay copy without consuming the live request body.
@@ -642,6 +695,62 @@ func codexOperatorHeaderValue(ctx context.Context, auth *cliproxyauth.Auth, clie
 	resolved := (&http.Request{Header: http.Header{}}).WithContext(ctx)
 	util.ApplyCustomHeadersFromAttrs(resolved, auth.Attributes, clientHeaders)
 	return strings.TrimSpace(resolved.Header.Get(name))
+}
+
+func (e *CodexExecutor) rotateSessionOnTurnLimit(auth *cliproxyauth.Auth) bool {
+	var cfg *config.Config
+	if e != nil {
+		cfg = e.cfg
+	}
+	return codexRotateSessionOnTurnLimitEnabled(cfg, auth)
+}
+
+func (e *CodexExecutor) rotateSessionMaxTurns(auth *cliproxyauth.Auth) int {
+	var cfg *config.Config
+	if e != nil {
+		cfg = e.cfg
+	}
+	return codexRotateSessionMaxTurns(cfg, auth)
+}
+
+func codexRotateSessionMaxTurns(cfg *config.Config, auth *cliproxyauth.Auth) int {
+	if !codexRotateSessionOnTurnLimitEnabled(cfg, auth) {
+		return 0
+	}
+	if auth != nil && len(auth.Attributes) > 0 {
+		if raw, ok := auth.Attributes[cliproxyauth.AttributeCodexRotateSessionMaxTurns]; ok {
+			if parsed, errParse := strconv.Atoi(strings.TrimSpace(raw)); errParse == nil {
+				if parsed < 0 {
+					return 0
+				}
+				return parsed
+			}
+		}
+	}
+	if entry := resolveCodexKeyConfig(cfg, auth); entry != nil && entry.RotateSessionMaxTurns > 0 {
+		return entry.RotateSessionMaxTurns
+	}
+	return 0
+}
+
+func codexRotateSessionOnTurnLimitEnabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
+	if !codexAuthUsesAPIKey(auth) {
+		return false
+	}
+	if provider := strings.TrimSpace(auth.Provider); provider != "" && !strings.EqualFold(provider, "codex") {
+		return false
+	}
+	if auth != nil && len(auth.Attributes) > 0 {
+		if raw, ok := auth.Attributes[cliproxyauth.AttributeCodexRotateSessionOnTurnLimit]; ok {
+			if parsed, errParse := strconv.ParseBool(strings.TrimSpace(raw)); errParse == nil {
+				return parsed
+			}
+		}
+	}
+	if entry := resolveCodexKeyConfig(cfg, auth); entry != nil {
+		return entry.RotateSessionOnTurnLimit
+	}
+	return false
 }
 
 func isCodexCloakingDisabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {

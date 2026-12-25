@@ -433,6 +433,12 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		if provider == "codex" && entry.AlphaSearch {
 			attrs[coreauth.AttributeCodexAlphaSearch] = "true"
 		}
+		if provider == "codex" && entry.RotateSessionOnTurnLimit {
+			attrs[coreauth.AttributeCodexRotateSessionOnTurnLimit] = "true"
+			if entry.RotateSessionMaxTurns > 0 {
+				attrs[coreauth.AttributeCodexRotateSessionMaxTurns] = strconv.Itoa(entry.RotateSessionMaxTurns)
+			}
+		}
 		if provider == "codex" && entry.DisableCodexCloaking != nil {
 			attrs[coreauth.AttributeCodexDisableCloaking] = strconv.FormatBool(*entry.DisableCodexCloaking)
 		}

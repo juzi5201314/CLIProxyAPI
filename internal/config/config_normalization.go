@@ -356,6 +356,8 @@ func (cfg *Config) SanitizeXAIKeys() {
 	for i := range cfg.XAIKey {
 		cfg.XAIKey[i].AlphaSearch = false
 		cfg.XAIKey[i].WebsocketRelay = false
+		cfg.XAIKey[i].RotateSessionOnTurnLimit = false
+		cfg.XAIKey[i].RotateSessionMaxTurns = 0
 	}
 }
 
@@ -391,6 +393,8 @@ func sanitizeMetaKeyEntries(entries []MetaKey) []MetaKey {
 		e.RequestCompression = NormalizeConfiguredRequestCompression(e.RequestCompression)
 		e.AlphaSearch = false
 		e.WebsocketRelay = false
+		e.RotateSessionOnTurnLimit = false
+		e.RotateSessionMaxTurns = 0
 		out = append(out, e)
 	}
 	return out
@@ -408,6 +412,9 @@ func sanitizeCodexKeyEntries(entries []CodexKey) []CodexKey {
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.ServiceTier = NormalizeConfiguredServiceTier(e.ServiceTier)
 		e.RequestCompression = NormalizeConfiguredRequestCompression(e.RequestCompression)
+		if e.RotateSessionMaxTurns < 0 {
+			e.RotateSessionMaxTurns = 0
+		}
 		e.Headers = NormalizeHeaders(e.Headers)
 		e.ExcludedModels, e.Disabled = migrateExcludedAllToDisabled(e.ExcludedModels, e.Disabled)
 		if e.BaseURL == "" {

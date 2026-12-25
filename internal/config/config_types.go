@@ -957,6 +957,16 @@ type CodexKey struct {
 	// AlphaSearch allows this Codex API key to serve the Alpha Search endpoint.
 	AlphaSearch bool `yaml:"alpha-search,omitempty" json:"alpha-search,omitempty"`
 
+	// RotateSessionOnTurnLimit automatically rotates outbound session identifiers
+	// and retries once when a third-party Codex API key upstream returns HTTP 400
+	// indicating a per-session turn or call count limit has been reached.
+	RotateSessionOnTurnLimit bool `yaml:"rotate-session-on-turn-limit,omitempty" json:"rotate-session-on-turn-limit,omitempty"`
+
+	// RotateSessionMaxTurns optionally rotates outbound session identifiers
+	// proactively once a session ID reaches this many requests (0 = smart HTTP 400 fallback only).
+	// Effective only when RotateSessionOnTurnLimit is true.
+	RotateSessionMaxTurns int `yaml:"rotate-session-max-turns,omitempty" json:"rotate-session-max-turns,omitempty"`
+
 	// ProxyURL overrides the global proxy setting for this API key if provided.
 	ProxyURL string `yaml:"proxy-url" json:"proxy-url"`
 

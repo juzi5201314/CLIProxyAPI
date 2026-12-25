@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -19,7 +20,37 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if helps.CodexRelayTurnFromContext(ctx) != nil || !e.rotateSessionOnTurnLimit(auth) {
+		return e.executeStreamOnce(ctx, auth, req, opts)
+	}
+	slot := &codexWebsocketRotationSlot{}
+	attemptCtx := withCodexWebsocketRotationSlot(ctx, slot)
+	var lastErr error
+	for {
+		res, err := e.executeStreamOnce(attemptCtx, auth, req, opts)
+		if err == nil {
+			return res, nil
+		}
+		if errors.Is(err, errCodexSessionRotationUnchanged) && lastErr != nil {
+			return nil, lastErr
+		}
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		nextID, ok := slot.state.PrepareRetryError(err)
+		if !ok {
+			return nil, err
+		}
+		lastErr = err
+		attemptCtx = helps.WithCodexSessionRotationIdentity(withCodexWebsocketRotationSlot(ctx, slot), nextID)
+	}
+}
+
+func (e *CodexWebsocketsExecutor) executeStreamOnce(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	log.Debugf("Executing Codex Websockets stream request with auth ID: %s, model: %s", auth.ID, req.Model)
 	if ctx == nil {
 		ctx = context.Background()
@@ -506,8 +537,9 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				// can deliver anything.
 				overloadFailover := isCodexOverloadBootstrapFailure(terminalBody)
 				usageLimitFailover := isCodexUsageLimitError(terminalBody)
-				failoverPending := overloadFailover || usageLimitFailover
-				if failoverPending && timeoutReached {
+				sessionLimitFailover := relay == nil && e.rotateSessionOnTurnLimit(auth) && helps.IsCodexSessionTurnLimitError(streamErr.StatusCode(), terminalBody)
+				failoverPending := overloadFailover || usageLimitFailover || sessionLimitFailover
+				if (overloadFailover || usageLimitFailover) && timeoutReached {
 					failoverPending = false
 					helps.LogWithRequestID(ctx).Debugf("codex websockets executor: bootstrap overload rejection after %d messages read / %v, time budget exhausted; delivering in-stream", bufferedFrames, timeSinceStart)
 				}
@@ -590,6 +622,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 					reporter.Publish(ctx, detail)
 				} else {
 					reporter.EnsurePublished(ctx)
+				}
+				if relay == nil {
+					if slot := codexWebsocketRotationSlotFromContext(ctx); slot != nil && slot.state != nil {
+						slot.state.RecordSuccess()
+					}
 				}
 				publishCodexImageToolUsageWithOutputItems(ctx, reporter, clientBody, completedPayload, outputItemsByIndex, outputItemsFallback)
 			}
@@ -858,6 +895,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				} else {
 					reporter.EnsurePublished(ctx)
 				}
+				if relay == nil {
+					if slot := codexWebsocketRotationSlotFromContext(ctx); slot != nil && slot.state != nil {
+						slot.state.RecordSuccess()
+					}
+				}
 				publishCodexImageToolUsageWithOutputItems(ctx, reporter, clientBody, completedPayload, outputItemsByIndex, outputItemsFallback)
 			}
 
@@ -1039,7 +1081,12 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if errSession != nil {
 		return nil, errSession
 	}
-	if helps.CodexRelayTurnFromContext(ctx) == nil {
+	rotationSlot := codexWebsocketRotationSlotFromContext(ctx)
+	relay := helps.CodexRelayTurnFromContext(ctx)
+	if relay == nil && rotationSlot != nil {
+		rotationSlot.applyToDoc(ctx, doc, wsHeaders, auth, apiKey, baseURL, e.cfg, preserveNativeOutput, opts.Headers)
+	}
+	if relay == nil {
 		helps.FinalizePayloadDoc(ctx, doc)
 	}
 	body = doc.Bytes()
@@ -1053,6 +1100,9 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, preserveNativeOutput, opts.Headers)
 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
 	applyModelHeaderOverrides(ctx, wsHeaders, upstreamModel, e.cfg, auth, opts.Headers)
+	if relay == nil && rotationSlot != nil && !rotationSlot.applyToHeaders(wsHeaders, body) {
+		return nil, errCodexSessionRotationUnchanged
+	}
 	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, wsHeaders, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
 		return nil, errValidate
 	}

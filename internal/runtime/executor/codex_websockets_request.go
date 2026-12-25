@@ -76,7 +76,9 @@ func applyCodexPromptCacheHeadersWithContextDoc(ctx context.Context, from sdktra
 			cache.ID = strings.Clone(promptCacheKey.String())
 		}
 	}
-	if cache.ID == "" {
+	if override := helps.CodexSessionRotationIdentityFromContext(ctx); override != "" {
+		cache.ID = override
+	} else if cache.ID == "" {
 		cache.ID = helps.ProviderSessionUUID("codex", req.Metadata)
 	}
 
@@ -88,6 +90,50 @@ func applyCodexPromptCacheHeadersWithContextDoc(ctx context.Context, from sdktra
 	}
 
 	return headers, changed, nil
+}
+
+type codexWebsocketRotationSlotKey struct{}
+
+type codexWebsocketRotationSlot struct {
+	state *helps.CodexSessionRotationState
+}
+
+func withCodexWebsocketRotationSlot(ctx context.Context, slot *codexWebsocketRotationSlot) context.Context {
+	return context.WithValue(ctx, codexWebsocketRotationSlotKey{}, slot)
+}
+
+func codexWebsocketRotationSlotFromContext(ctx context.Context) *codexWebsocketRotationSlot {
+	if ctx == nil {
+		return nil
+	}
+	slot, _ := ctx.Value(codexWebsocketRotationSlotKey{}).(*codexWebsocketRotationSlot)
+	return slot
+}
+
+func (s *codexWebsocketRotationSlot) applyToDoc(ctx context.Context, doc *ojson.Doc, wsHeaders http.Header, auth *cliproxyauth.Auth, apiKey, baseURL string, cfg *config.Config, nativeRequest bool, clientHeaders http.Header) {
+	if s == nil || doc == nil {
+		return
+	}
+	if s.state == nil {
+		probeHeaders := applyCodexWebsocketHeaders(ctx, wsHeaders.Clone(), auth, apiKey, cfg, nativeRequest, clientHeaders)
+		applyModelHeaderOverrides(ctx, probeHeaders, strings.TrimSpace(doc.Get("model").String()), cfg, auth, clientHeaders)
+		origin := helps.ExtractCodexSessionRotationOrigin(probeHeaders, doc, util.SessionIDFromContext(ctx))
+		scope := helps.CodexSessionRotationScope(auth, baseURL, apiKey)
+		s.state = helps.NewCodexSessionRotationState(helps.GlobalCodexSessionRotator, scope, origin, doc.Bytes(), codexRotateSessionMaxTurns(cfg, auth))
+	}
+	if s.state.UsingRotation {
+		helps.ApplyCodexSessionRotationBodyDoc(doc, s.state.Origin, s.state.ActiveID)
+	}
+}
+
+func (s *codexWebsocketRotationSlot) applyToHeaders(wsHeaders http.Header, body []byte) bool {
+	if s == nil || s.state == nil {
+		return true
+	}
+	if s.state.UsingRotation {
+		helps.ApplyCodexSessionRotationHeaders(wsHeaders, s.state.Origin, s.state.ActiveID)
+	}
+	return s.state.RecordFingerprint(helps.CodexSessionRotationFingerprint(wsHeaders, body))
 }
 
 func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *cliproxyauth.Auth, token string, cfg *config.Config, nativeRequest bool, clientHeaders ...http.Header) http.Header {

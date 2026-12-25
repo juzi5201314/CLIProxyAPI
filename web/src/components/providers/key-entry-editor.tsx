@@ -89,6 +89,8 @@ const CODEX_BEHAVIOR: BehaviorRow[] = [
   WEBSOCKETS_ROW,
   { key: "websocket-relay", labelKey: "websocketRelay", hintKey: "websocketRelayHint", type: "switch" },
   { key: "alpha-search", labelKey: "alphaSearch", hintKey: "alphaSearchHint", type: "switch" },
+  { key: "rotate-session-on-turn-limit", labelKey: "rotateSessionOnTurnLimit", hintKey: "rotateSessionOnTurnLimitHint", type: "switch" },
+  { key: "rotate-session-max-turns", labelKey: "rotateSessionMaxTurns", hintKey: "rotateSessionMaxTurnsHint", type: "number", placeholder: "0" },
   { key: "disable-codex-cloaking", labelKey: "disableCodexCloaking", hintKey: "disableCodexCloakingHint", type: "tri" },
 ];
 const XAI_BEHAVIOR: BehaviorRow[] = [
@@ -381,9 +383,11 @@ export function KeyEntryEditorSheet({
 
           <EditorSection title={t("providers.behavior")}>
             <div className="space-y-1">
-              {behavior.map((row) => (
-                <BehaviorControl key={row.key} row={row} draft={draft} inheritedCompression={inheritedCompression} onPatch={patch} />
-              ))}
+              {behavior
+                .filter((row) => row.key !== "rotate-session-max-turns" || Boolean(draft["rotate-session-on-turn-limit"]))
+                .map((row) => (
+                  <BehaviorControl key={row.key} row={row} draft={draft} inheritedCompression={inheritedCompression} onPatch={patch} />
+                ))}
               <ConnectionPoolEditor
                 value={draft["connection-pool"] as ConnectionPoolConfig | undefined}
                 onChange={(next) => patch("connection-pool", next)}

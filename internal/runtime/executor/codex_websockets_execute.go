@@ -3,6 +3,7 @@ package executor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -17,7 +18,42 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+var errCodexSessionRotationUnchanged = errors.New("codex session rotation did not change outbound session identity")
+
+func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if opts.Alt == "responses/compact" || helps.CodexRelayTurnFromContext(ctx) != nil || !e.rotateSessionOnTurnLimit(auth) {
+		return e.executeOnce(ctx, auth, req, opts)
+	}
+	slot := &codexWebsocketRotationSlot{}
+	attemptCtx := withCodexWebsocketRotationSlot(ctx, slot)
+	var lastErr error
+	for {
+		resp, err := e.executeOnce(attemptCtx, auth, req, opts)
+		if err == nil {
+			if slot.state != nil {
+				slot.state.RecordSuccess()
+			}
+			return resp, nil
+		}
+		if errors.Is(err, errCodexSessionRotationUnchanged) && lastErr != nil {
+			return cliproxyexecutor.Response{}, lastErr
+		}
+		if ctx.Err() != nil {
+			return cliproxyexecutor.Response{}, err
+		}
+		nextID, ok := slot.state.PrepareRetryError(err)
+		if !ok {
+			return cliproxyexecutor.Response{}, err
+		}
+		lastErr = err
+		attemptCtx = helps.WithCodexSessionRotationIdentity(withCodexWebsocketRotationSlot(ctx, slot), nextID)
+	}
+}
+
+func (e *CodexWebsocketsExecutor) executeOnce(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -146,6 +182,10 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if errSession != nil {
 		return resp, errSession
 	}
+	rotationSlot := codexWebsocketRotationSlotFromContext(ctx)
+	if relay == nil && rotationSlot != nil {
+		rotationSlot.applyToDoc(ctx, doc, wsHeaders, auth, apiKey, baseURL, e.cfg, nativeRequest, opts.Headers)
+	}
 	var relayFullBody []byte
 	if relay == nil {
 		helps.FinalizePayloadDoc(ctx, doc)
@@ -168,6 +208,9 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, nativeRequest, opts.Headers)
 	applyCodexRoutingHint(ctx, wsHeaders, auth, upstreamModel, body, opts.Headers)
 	applyModelHeaderOverrides(ctx, wsHeaders, upstreamModel, e.cfg, auth, opts.Headers)
+	if relay == nil && rotationSlot != nil && !rotationSlot.applyToHeaders(wsHeaders, body) {
+		return resp, errCodexSessionRotationUnchanged
+	}
 	if errValidate := helps.ValidateCodexHostedImageGenerationDoc(doc, wsHeaders, e.cfg, !useSIWC && !codexAuthUsesAPIKey(auth)); errValidate != nil {
 		return resp, errValidate
 	}

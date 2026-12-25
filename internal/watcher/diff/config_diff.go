@@ -416,6 +416,12 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			if o.AlphaSearch != n.AlphaSearch {
 				changes = append(changes, fmt.Sprintf("codex[%d].alpha-search: %t -> %t", i, o.AlphaSearch, n.AlphaSearch))
 			}
+			if o.RotateSessionOnTurnLimit != n.RotateSessionOnTurnLimit {
+				changes = append(changes, fmt.Sprintf("codex[%d].rotate-session-on-turn-limit: %t -> %t", i, o.RotateSessionOnTurnLimit, n.RotateSessionOnTurnLimit))
+			}
+			if o.RotateSessionMaxTurns != n.RotateSessionMaxTurns {
+				changes = append(changes, fmt.Sprintf("codex[%d].rotate-session-max-turns: %d -> %d", i, o.RotateSessionMaxTurns, n.RotateSessionMaxTurns))
+			}
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-cooling", i), o.DisableCooling, n.DisableCooling)
 			changes = appendOptionalBoolChange(changes, fmt.Sprintf("codex[%d].disable-codex-cloaking", i), o.DisableCodexCloaking, n.DisableCodexCloaking)
 			if strings.TrimSpace(o.APIKey) != strings.TrimSpace(n.APIKey) {
