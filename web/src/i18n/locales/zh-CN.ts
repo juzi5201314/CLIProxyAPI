@@ -1069,6 +1069,8 @@ const zhCN = {
     formMode: "表单模式",
     alphaSearch: "Alpha Search",
     alphaSearchHint: "允许该凭据提供 Alpha Search 端点。",
+    forceFilePurposeUserData: "强制文件用途为 user_data",
+    forceFilePurposeUserDataHint: "上传到 /v1/files 时强制设置 purpose=user_data，未传时自动补齐。关闭时保留客户端原值。",
     rotateSessionOnTurnLimit: "会话轮次超限自动更换 Session ID",
     rotateSessionOnTurnLimitHint: "默认关闭。开启后可手动指定单会话最大请求轮次，到达阈值即主动切换 session ID，并保留 400 报错智能识别作为兜底。",
     rotateSessionMaxTurns: "单会话切换请求次数阈值",

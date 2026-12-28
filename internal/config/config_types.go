@@ -1291,6 +1291,9 @@ type CodexKey struct {
 	// AlphaSearch allows this Codex API key to serve the Alpha Search endpoint.
 	AlphaSearch bool `yaml:"alpha-search,omitempty" json:"alpha-search,omitempty"`
 
+	// ForceFilePurposeUserData replaces or supplies purpose=user_data on Files uploads.
+	ForceFilePurposeUserData bool `yaml:"force-file-purpose-user-data,omitempty" json:"force-file-purpose-user-data,omitempty"`
+
 	// RotateSessionOnTurnLimit automatically rotates outbound session identifiers
 	// and retries once when a third-party Codex API key upstream returns HTTP 400
 	// indicating a per-session turn or call count limit has been reached.
@@ -1569,6 +1572,9 @@ type OpenAICompatibility struct {
 
 	// SupportPromptCacheKey enables derived prompt_cache_key injection for supported requests.
 	SupportPromptCacheKey bool `yaml:"support-prompt-cache-key,omitempty" json:"support-prompt-cache-key,omitempty"`
+
+	// ForceFilePurposeUserData replaces or supplies purpose=user_data on Files uploads.
+	ForceFilePurposeUserData bool `yaml:"force-file-purpose-user-data,omitempty" json:"force-file-purpose-user-data,omitempty"`
 
 	// DisableCooling overrides the global cooling policy for this provider when set.
 	// True disables auth/model cooldowns; false explicitly enables them.

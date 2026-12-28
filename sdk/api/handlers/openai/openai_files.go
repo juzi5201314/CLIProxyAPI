@@ -1,10 +1,12 @@
 package openai
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strings"
@@ -161,11 +163,16 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 		if account != "" {
 			up.Header.Set("ChatGPT-Account-ID", account)
 		}
-		if r.Method == http.MethodPost {
-			h.uploadCodexFile(c, codexvideo.Remote{Client: &client, Token: token, AccountID: account}, binding)
-			return
-		}
 	}
+	forceUserData := a.Attributes[auth.AttributeForceFilePurposeUserData] == "true" && a.AuthKind() == auth.AuthKindAPIKey
+	if r.Method == http.MethodPost && (endpoint.ChatGPT || forceUserData) {
+		h.uploadFile(c, &client, up, binding)
+		return
+	}
+	h.sendFileRequest(c, &client, up, binding, id, content)
+}
+
+func (h *OpenAIResponsesAPIHandler) sendFileRequest(c *gin.Context, client *http.Client, up *http.Request, binding fileBinding, id string, content bool) {
 	resp, err := client.Do(up)
 	if err != nil {
 		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
@@ -180,12 +187,12 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 			log.Warn("Files: closing upstream response failed")
 		}
 	}()
-	h.forwardFileResponse(c, &client, resp, binding, id, content)
+	h.forwardFileResponse(c, client, resp, binding, id, content)
 }
 
-// ChatGPT is not the public multipart API. Spool large inputs to a temporary
-// multipart file for the signed PUT; discard it even if the upload fails.
-func (h *OpenAIResponsesAPIHandler) uploadCodexFile(c *gin.Context, remote codexvideo.Remote, binding fileBinding) {
+// A signed PUT or a purpose override needs the individual parts. Keep large
+// files on temporary storage and stream them without a second copy.
+func (h *OpenAIResponsesAPIHandler) uploadFile(c *gin.Context, client *http.Client, up *http.Request, binding fileBinding) {
 	r := c.Request
 	if err := r.ParseMultipartForm(1 << 20); err != nil {
 		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
@@ -201,13 +208,19 @@ func (h *OpenAIResponsesAPIHandler) uploadCodexFile(c *gin.Context, remote codex
 			log.Warn("Files: temporary upload cleanup failed")
 		}
 	}()
-	if len(form.File) != 1 || len(form.File["file"]) != 1 || len(form.Value["purpose"]) != 1 {
-		fileError(c, 400, "invalid_multipart", "Expected one file and one purpose")
+	if len(form.File) != 1 || len(form.File["file"]) != 1 {
+		fileError(c, 400, "invalid_multipart", "Expected a single file")
 		return
 	}
-	if form.Value["purpose"][0] != "user_data" || len(form.Value) != 1 {
-		fileUnsupported(c, "ChatGPT Codex uploads support purpose=user_data without an expiration policy")
-		return
+	if binding.ChatGPT {
+		if len(form.Value["purpose"]) != 1 {
+			fileError(c, 400, "invalid_multipart", "Expected a single purpose")
+			return
+		}
+		if form.Value["purpose"][0] != "user_data" || len(form.Value) != 1 {
+			fileUnsupported(c, "ChatGPT Codex uploads support purpose=user_data without an expiration policy")
+			return
+		}
 	}
 	part := form.File["file"][0]
 	if part.Size > maxFileBytes {
@@ -228,6 +241,19 @@ func (h *OpenAIResponsesAPIHandler) uploadCodexFile(c *gin.Context, remote codex
 			log.Warn("Files: temporary file close failed")
 		}
 	}()
+	if !binding.ChatGPT {
+		if errRewrite := setUserDataUpload(up, form, part, f); errRewrite != nil {
+			fileError(c, 400, "invalid_multipart", "Cannot set file purpose to user_data")
+			return
+		}
+		h.sendFileRequest(c, client, up, binding, "", false)
+		return
+	}
+	remote := codexvideo.Remote{
+		Client:    client,
+		Token:     strings.TrimPrefix(up.Header.Get("Authorization"), "Bearer "),
+		AccountID: up.Header.Get("ChatGPT-Account-ID"),
+	}
 	name := part.Filename
 	model := ""
 	if strings.HasPrefix(strings.ToLower(part.Header.Get("Content-Type")), "video/") || strings.HasSuffix(strings.ToLower(name), ".mp4") || strings.HasSuffix(strings.ToLower(name), ".webm") {
@@ -256,4 +282,31 @@ func (h *OpenAIResponsesAPIHandler) uploadCodexFile(c *gin.Context, remote codex
 		"object": "file", "id": uploaded.ID, "bytes": part.Size, "filename": uploaded.Name,
 		"created_at": now.Unix(), "purpose": "user_data", "status": "processed",
 	})
+}
+
+// Build only the multipart framing in memory. The file reader stays between
+// the opening and closing boundaries, with an exact length for strict gateways.
+func setUserDataUpload(up *http.Request, form *multipart.Form, part *multipart.FileHeader, file io.Reader) error {
+	var framing bytes.Buffer
+	writer := multipart.NewWriter(&framing)
+	form.Value["purpose"] = []string{"user_data"}
+	for field, values := range form.Value {
+		for _, value := range values {
+			if err := writer.WriteField(field, value); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := writer.CreatePart(part.Header); err != nil {
+		return err
+	}
+	prefixLen := framing.Len()
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	data := framing.Bytes()
+	up.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data[:prefixLen]), file, bytes.NewReader(data[prefixLen:])))
+	up.ContentLength = int64(len(data)) + part.Size
+	up.Header.Set("Content-Type", writer.FormDataContentType())
+	return nil
 }

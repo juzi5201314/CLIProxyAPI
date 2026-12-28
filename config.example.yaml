@@ -937,6 +937,7 @@ upstream:
 #           #   enabled: false                # opt this key out while the group stays pooled
 #           disable-codex-cloaking: false # optional: true disables cloaking; OAuth provider settings do not apply here
 #           alpha-search: false # optional: allow this key to serve /v1/alpha/search via base-url + /alpha/search
+#           force-file-purpose-user-data: false # optional: replace or supply purpose=user_data on POST /v1/files
 #           rotate-session-on-turn-limit: false # optional: enable automatic session ID rotation on third-party Codex turn/call limits (smart HTTP 400 fallback included)
 #           rotate-session-max-turns: 0 # optional: proactively rotate after N successful (2xx) upstream requests per session ID (0 = smart HTTP 400 fallback only)
 #           websockets: false # optional: use the Codex upstream WebSocket transport for downstream WebSocket requests
@@ -1141,6 +1142,7 @@ upstream:
 #       prefix: "test" # optional: require calls like "test/kimi-k2" to target this provider's credentials
 #       base-url: "https://openrouter.ai/api/v1" # The base URL of the provider.
 #       support-prompt-cache-key: false # optional: derive prompt_cache_key for requests from all input protocols
+#       force-file-purpose-user-data: false # optional: apply to uploads for all keys in this group
 #       disable-cooling: false # optional provider override: true disables cooling, false enables it; omit to inherit global
 #       request-retry: 3 # optional per-provider override; 0 disables additional rounds; omit or set < 0 to inherit global
 #       max-concurrency: 10 # optional provider-level limit shared across all keys of this entry (0 or omit = unlimited)

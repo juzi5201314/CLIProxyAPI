@@ -1071,6 +1071,8 @@ const en = {
     formMode: "Form Mode",
     alphaSearch: "Alpha Search",
     alphaSearchHint: "Allow this credential to serve the Alpha Search endpoint.",
+    forceFilePurposeUserData: "Force file purpose to user_data",
+    forceFilePurposeUserDataHint: "Set purpose=user_data on /v1/files uploads, even if omitted. When off, keep the client's original value.",
     rotateSessionOnTurnLimit: "Auto-rotate session on turn limit",
     rotateSessionOnTurnLimitHint: "Automatically rotate the session ID when a per-session turn/call limit is reached, with smart HTTP 400 detection as fallback.",
     rotateSessionMaxTurns: "Session rotation threshold (2xx requests)",

@@ -47,10 +47,12 @@ Use the returned ID in the corresponding Responses input content, for example `{
 
 ## Routing and lifetime
 
+In the API Key Providers editor, enable **Force file purpose to user_data** under **Behavior** for a Codex API key or an OpenAI-compatible provider (all its keys). The matching YAML field is `force-file-purpose-user-data: true`. The default is off. This replaces any supplied upload purpose, including `batch` or `fine-tune`, or adds it if absent. It does not change list filters, other providers, or OAuth. Leave it off if you use the same key for other file purposes.
+
 - Without a hint, CPA schedules one eligible credential. An upload is never replayed on another account. The optional headers `X-CPA-Files-Provider` (e.g. `codex` or an OpenAI-compatible configuration name), `X-CPA-Files-Auth-Kind` (`api_key` or `oauth`), and `X-CPA-Files-Model` narrow scheduling. A model hint is useful before inference in a mixed pool.
 - CPA returns the upstream ID. Known IDs, including pagination cursors and Responses references, pin the original credential and project. Conflicting projects or credentials fail rather than combining files. A list without a cursor is a new selection, not a merged listing. Unknown external IDs are sent to one selected project without searching other accounts.
 - The process remembers up to 32,768 routing entries. With a configured KV store, uploads and retrieved metadata also persist routing data across restarts, respecting upstream expiration. Without KV, evicted IDs and IDs seen before a restart are treated as external. Use project-specific hints or list the correct project again. The Home dispatcher does not currently provide this affinity and returns an explicit routing error.
-- Standard multipart bodies and downloads stream through CPA. Allow for up to 512 MiB per file plus multipart framing. For direct ChatGPT, the multipart parser may temporarily spool large uploads to disk for the signed PUT. Temporary data is removed when the request ends. No file library is stored in CPA. Request body logging excludes Files routes.
+- Standard multipart bodies and downloads stream through CPA. Allow for up to 512 MiB per file plus multipart framing. For direct ChatGPT or when the purpose override is enabled, the multipart parser may temporarily spool large uploads to disk for the signed PUT. Temporary data is removed when the request ends. No file library is stored in CPA. Request body logging excludes Files routes.
 
 ## Direct ChatGPT OAuth
 

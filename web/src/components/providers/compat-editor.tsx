@@ -69,6 +69,7 @@ export interface CompatProvider {
   disabled?: boolean;
   headers?: Record<string, string>;
   "support-prompt-cache-key"?: boolean;
+  "force-file-purpose-user-data"?: boolean;
   "disable-cooling"?: boolean;
   "request-retry"?: number;
   "max-concurrency"?: number;
@@ -304,6 +305,12 @@ export function CompatEditorSheet({
                 hint={t("providers.cacheKeyHint")}
                 checked={Boolean(draft["support-prompt-cache-key"])}
                 onCheckedChange={(checked) => patch({ "support-prompt-cache-key": checked })}
+              />
+              <SwitchRow
+                label={t("providers.forceFilePurposeUserData")}
+                hint={t("providers.forceFilePurposeUserDataHint")}
+                checked={Boolean(draft["force-file-purpose-user-data"])}
+                onCheckedChange={(checked) => patch({ "force-file-purpose-user-data": checked })}
               />
               <SwitchRow
                 label={t("providers.cooling")}

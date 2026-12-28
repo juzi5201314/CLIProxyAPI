@@ -98,3 +98,19 @@ test("OpenAI compatible groups normalize YAML booleans and retain their own list
   assert.deepEqual(saved, [{ name: "compat", "request-compression": "zstd", keys: [{ "api-key": "one" }] }]);
   assert.deepEqual(applyProviderEdit(kind, saved, 0, null), []);
 });
+
+test("Files purpose override follows the edited Codex key or compatibility group", () => {
+  const field = "force-file-purpose-user-data";
+  const keys = [{ "api-key": "first" }, { "api-key": "second" }];
+  const raw = [{ name: "sample", keys }];
+  for (const kind of ["codex", "openai-compatibility"]) {
+    const [row] = providerEditorRows(kind, raw);
+    const saved = applyProviderEdit(kind, raw, 0, { ...row!.entry, [field]: true });
+    const [updated, sibling] = providerEditorRows(kind, saved);
+    assert.equal(updated!.entry[field], true);
+    if (kind === "codex") assert.equal(sibling!.entry[field], undefined);
+    else assert.deepEqual(saved[0]!.keys, keys);
+    const cleared = applyProviderEdit(kind, saved, 0, { ...updated!.entry, [field]: false });
+    assert.equal(providerEditorRows(kind, cleared)[0]!.entry[field], false);
+  }
+});

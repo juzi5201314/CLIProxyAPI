@@ -523,6 +523,9 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 			if o.AlphaSearch != n.AlphaSearch {
 				changes = append(changes, fmt.Sprintf("codex[%d].alpha-search: %t -> %t", i, o.AlphaSearch, n.AlphaSearch))
 			}
+			if o.ForceFilePurposeUserData != n.ForceFilePurposeUserData {
+				changes = append(changes, fmt.Sprintf("codex[%d].force-file-purpose-user-data: %t -> %t", i, o.ForceFilePurposeUserData, n.ForceFilePurposeUserData))
+			}
 			if o.RotateSessionOnTurnLimit != n.RotateSessionOnTurnLimit {
 				changes = append(changes, fmt.Sprintf("codex[%d].rotate-session-on-turn-limit: %t -> %t", i, o.RotateSessionOnTurnLimit, n.RotateSessionOnTurnLimit))
 			}

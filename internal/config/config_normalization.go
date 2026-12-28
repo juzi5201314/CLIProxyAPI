@@ -476,6 +476,7 @@ func (e *CodexKey) NormalizeProviderFields(provider string) {
 	}
 	if provider == "xai" || provider == "meta" {
 		e.AlphaSearch = false
+		e.ForceFilePurposeUserData = false
 		e.HTTPToWebsockets = false
 		e.WebsocketRelay = false
 		e.RotateSessionOnTurnLimit = false

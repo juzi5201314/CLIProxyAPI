@@ -26,6 +26,7 @@ const (
 	AttributeCodexRotateSessionOnTurnLimit = "codex_rotate_session_on_turn_limit"
 	AttributeConfigIndex                   = "config_index"
 	AttributeConfiguredAccountID           = "configured_account_id"
+	AttributeForceFilePurposeUserData      = "force_file_purpose_user_data"
 	AttributeHTTPToWebsockets              = "http_to_websockets"
 	AttributeMaxConcurrency                = "max_concurrency"
 	AttributePath                          = "path"

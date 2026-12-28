@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/synthesizer"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -72,6 +73,87 @@ type fileResponseExecutor struct {
 func (e *fileResponseExecutor) Execute(_ context.Context, a *auth.Auth, req core.Request, _ core.Options) (core.Response, error) {
 	e.selected, e.payload = a.ID, req.Payload
 	return core.Response{Payload: []byte(`{"id":"resp_files","object":"response","output":[]}`)}, nil
+}
+
+func TestOpenAIFilesProviderPurposeOverride(t *testing.T) {
+	cfg, err := config.ParseConfigBytes([]byte(`config-version: 8
+access:
+  api-keys: [client]
+api-keys:
+  codex:
+    - base-url: https://codex.invalid/v1
+      keys:
+        - api-key: key-one
+          force-file-purpose-user-data: true
+  openai-compatibility:
+    - name: enabled
+      base-url: https://enabled.invalid/v1
+      force-file-purpose-user-data: true
+      keys: [{api-key: key-two}]
+    - name: passthrough
+      base-url: https://passthrough.invalid/v1
+      keys: [{api-key: key-three}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServerWithConfig(t, cfg)
+	manager := s.handlers.AuthManager
+	manager.RegisterExecutor(new(fileResponseExecutor))
+	auths, err := synthesizer.NewConfigSynthesizer().Synthesize(&synthesizer.SynthesisContext{Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range auths {
+		if a.Provider != "codex" {
+			manager.RegisterExecutor(executor.NewOpenAICompatExecutor(a.Provider, cfg))
+		}
+		if _, errRegister := manager.Register(t.Context(), a); errRegister != nil {
+			t.Fatal(errRegister)
+		}
+	}
+	data := bytes.Repeat([]byte("\x00\xffpurpose=batch\r\n"), 1<<16)
+	for _, tc := range []struct{ provider, purpose, want string }{
+		{"codex", "assistants", "user_data"},
+		{"enabled", "", "user_data"},
+		{"passthrough", "batch", "batch"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			fields := map[string]string{"expires_after[anchor]": "created_at", "expires_after[seconds]": "3600"}
+			if tc.purpose != "" {
+				fields["purpose"] = tc.purpose
+			}
+			req := testFileUpload(t, "clip.wav", data, fields)
+			req.Header.Set("X-CPA-Files-Provider", tc.provider)
+			manager.SetRoundTripperProvider(filesTransport(func(up *http.Request) (*http.Response, error) {
+				if up.URL.Host != tc.provider+".invalid" {
+					t.Fatalf("wrong upstream %s", up.URL.Host)
+				}
+				raw, errRead := io.ReadAll(up.Body)
+				if errRead != nil || int64(len(raw)) != up.ContentLength {
+					t.Fatalf("invalid multipart length: %d, want %d; %v", len(raw), up.ContentLength, errRead)
+				}
+				up.Body = io.NopCloser(bytes.NewReader(raw))
+				if errForm := up.ParseMultipartForm(2 << 20); errForm != nil {
+					t.Fatal(errForm)
+				}
+				if purposes := up.MultipartForm.Value["purpose"]; len(purposes) != 1 || purposes[0] != tc.want {
+					t.Fatalf("purpose=%q want %q", purposes, tc.want)
+				}
+				f, part, errFile := up.FormFile("file")
+				if errFile != nil {
+					t.Fatal(errFile)
+				}
+				content, errContent := io.ReadAll(f)
+				_ = f.Close()
+				if errContent != nil || !bytes.Equal(content, data) || part.Filename != "clip.wav" || part.Header.Get("Content-Type") != "application/octet-stream" || up.FormValue("expires_after[seconds]") != "3600" || up.FormValue("expires_after[anchor]") != "created_at" {
+					t.Fatal("upload fields or binary content changed")
+				}
+				return fileReply(200, `{"object":"file","id":"file-`+tc.provider+`"}`), nil
+			}))
+			testFileRequest(t, s, req, "client", 200)
+		})
+	}
 }
 
 func TestOpenAIFilesSharedProjectAndResponses(t *testing.T) {

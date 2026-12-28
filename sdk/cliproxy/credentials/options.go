@@ -53,11 +53,21 @@ func ApplyCodexOptions(provider string, entry config.CodexKey, attrs map[string]
 	if provider == "codex" && entry.AlphaSearch {
 		attrs[auth.AttributeCodexAlphaSearch] = "true"
 	}
+	if provider == "codex" {
+		ApplyFilePurposeOption(entry.ForceFilePurposeUserData, attrs)
+	}
 	if provider == "codex" && entry.DisableCodexCloaking != nil {
 		attrs[auth.AttributeCodexDisableCloaking] = strconv.FormatBool(*entry.DisableCodexCloaking)
 	}
 	if provider == "codex" && entry.DisableImageGeneration != nil {
 		attrs[auth.AttributeCodexDisableImageGeneration] = entry.DisableImageGeneration.String()
+	}
+}
+
+// ApplyFilePurposeOption projects an enabled upload policy, leaving absent settings alone.
+func ApplyFilePurposeOption(force bool, attrs map[string]string) {
+	if force {
+		attrs[auth.AttributeForceFilePurposeUserData] = "true"
 	}
 }
 
@@ -191,9 +201,10 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 		return fmt.Errorf("encode credential options: %w", err)
 	}
 	var common struct {
-		AccountID             string `json:"account-id"`
-		Weight                *int   `json:"weight"`
-		SupportPromptCacheKey *bool  `json:"support-prompt-cache-key"`
+		AccountID                string `json:"account-id"`
+		Weight                   *int   `json:"weight"`
+		SupportPromptCacheKey    *bool  `json:"support-prompt-cache-key"`
+		ForceFilePurposeUserData bool   `json:"force-file-purpose-user-data"`
 	}
 	if err = json.Unmarshal(data, &common); err != nil {
 		return err
@@ -206,7 +217,7 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 	for field, value := range options {
 		if enabled, ok := value.(bool); ok && !enabled {
 			switch field {
-			case "websockets", "http-to-websockets", "allow-vertex-signatures", "rebuild-mid-system-message", "native-tool-search",
+			case "force-file-purpose-user-data", "websockets", "http-to-websockets", "allow-vertex-signatures", "rebuild-mid-system-message", "native-tool-search",
 				"experimental-cch-signing", "stream-function-call-arguments", "interactions":
 				delete(attrs, strings.ReplaceAll(field, "-", "_"))
 			case "alpha-search":
@@ -223,6 +234,9 @@ func ApplyStoredOptions(provider string, options map[string]any, attrs map[strin
 	}
 	if common.SupportPromptCacheKey != nil {
 		ApplyCompatibilityOptions(*common.SupportPromptCacheKey, attrs)
+	}
+	if provider != "codex" {
+		ApplyFilePurposeOption(common.ForceFilePurposeUserData, attrs)
 	}
 	ApplyWeight(common.Weight, attrs)
 	if rules, ok := options["request-scoped-errors"]; ok && rules != nil {

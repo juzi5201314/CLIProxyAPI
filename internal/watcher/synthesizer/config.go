@@ -527,6 +527,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 				attrs["service_tier"] = serviceTier
 			}
 			attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
+			credentials.ApplyFilePurposeOption(compat.ForceFilePurposeUserData, attrs)
 			addMaxConcurrencyToAttrs(entry.MaxConcurrency, attrs)
 			addProviderMaxConcurrencyToAttrs(compat.MaxConcurrency, providerConcurrencyKey, attrs)
 			if key != "" {
@@ -585,6 +586,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []Conf
 				attrs["service_tier"] = serviceTier
 			}
 			attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
+			credentials.ApplyFilePurposeOption(compat.ForceFilePurposeUserData, attrs)
 			addProviderMaxConcurrencyToAttrs(compat.MaxConcurrency, providerConcurrencyKey, attrs)
 			credentials.ApplyAccountID(compat.AccountID, attrs)
 			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {

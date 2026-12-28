@@ -25,10 +25,31 @@ func TestExecutionOptionsFromConfigUsesOneCompatibilityKey(t *testing.T) {
 	}
 }
 
+func TestFilePurposeOptionRoundTrip(t *testing.T) {
+	const field = "force-file-purpose-user-data"
+	for _, provider := range []string{"codex", "openai-compatible-sample"} {
+		attrs := map[string]string{}
+		var previous map[string]any
+		for _, enabled := range []bool{true, false} {
+			opts, err := ExecutionOptionsFromConfig(provider, map[string]any{field: enabled}, previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if errDispatch := DispatchOptions(provider, opts, attrs, map[string]any{}, nil); errDispatch != nil {
+				t.Fatal(errDispatch)
+			}
+			if (attrs["force_file_purpose_user_data"] == "true") != enabled {
+				t.Fatalf("%s: expected enabled=%t after dispatch", provider, enabled)
+			}
+			previous = opts
+		}
+	}
+}
+
 func TestExecutionOptionsUseProviderNormalization(t *testing.T) {
 	for _, provider := range []string{"meta", "xai", "codex"} {
 		t.Run(provider, func(t *testing.T) {
-			source := map[string]any{"http-to-websockets": true, "alpha-search": true}
+			source := map[string]any{"http-to-websockets": true, "alpha-search": true, "force-file-purpose-user-data": true}
 			options, err := ExecutionOptionsFromConfig(provider, source, source)
 			if err != nil {
 				t.Fatal(err)
