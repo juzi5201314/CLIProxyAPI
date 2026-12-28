@@ -41,7 +41,7 @@ import (
 )
 
 var (
-	Version           = "8.0.79-s6"
+	Version           = "8.1.40-s1"
 	Commit            = "none"
 	BuildDate         = "unknown"
 	DefaultConfigPath = ""
