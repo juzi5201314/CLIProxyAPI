@@ -128,6 +128,9 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	if headers == nil {
 		headers = http.Header{}
 	}
+	if scope, files := cliproxyauth.FilesScopeFromContext(ctx); files {
+		scope.ApplyHeaders(headers)
+	}
 	if strings.TrimSpace(token) != "" {
 		headers.Set("Authorization", "Bearer "+token)
 	} else {

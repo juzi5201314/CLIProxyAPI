@@ -32,6 +32,7 @@ auths/*
 docs/*
 !docs/codex-persistent.md
 !docs/management-api-v8.md
+!docs/openai-files.md
 !docs/websocket-tunnel.md
 !docs/websocket-tunnel_CN.md
 AGENTS.md

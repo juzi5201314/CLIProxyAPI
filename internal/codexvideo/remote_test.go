@@ -145,7 +145,7 @@ func TestFinalizeWaitsForUpstream(t *testing.T) {
 		return response(200, "application/json", `{"status":"success","download_url":"https://example.invalid/video"}`)
 	}}
 	r := newRemote(tr)
-	if err := r.finalize(t.Context(), r.httpClient(), "file_test", nil); err != nil {
+	if _, err := r.finalize(t.Context(), r.httpClient(), "file_test", nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(tr.all()) != 2 {

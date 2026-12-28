@@ -1172,6 +1172,13 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				allowCompactionReplayBypass,
 			)
 		}
+		var files responseFiles
+		if errMsg == nil {
+			files, errMsg = h.responseFiles(executionParent, c.Request.Header, requestJSON)
+			if files.AuthID != "" && (isPluginExecutorRoute || (requestRequiresCurrentUpstreamWebsocket && upstreamWebsocketAuthID != "" && upstreamWebsocketAuthID != files.AuthID) || (observedCompactionReplayAuthID != "" && observedCompactionReplayAuthID != files.AuthID)) {
+				errMsg = fileConflict()
+			}
+		}
 		if errMsg != nil {
 			h.LoggingAPIResponseError(context.WithValue(context.Background(), "gin", c), errMsg)
 			markAPIResponseTimestamp(c)
@@ -1254,7 +1261,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if executionAuthID == "" {
 			executionAuthID = observedCompactionReplayAuthID
 		}
-
+		if files.AuthID != "" {
+			executionAuthID = files.AuthID
+		}
 		var excludedAuthIDs []string
 		retriedPinnedFailover := false
 		var lastAttemptedAuthID string
@@ -1268,7 +1277,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		var completedPendingToolCallIDs []string
 		var forwardErrMsg *interfaces.ErrorMessage
 
-		turnExecutionParent := coreauth.WithFreshRequestContinuitySession(executionParent)
+		turnExecutionParent := coreauth.WithFreshRequestContinuitySession(files.withContext(executionParent))
 		for {
 			lastAttemptedAuthID = pinnedAuthID
 			attemptedUpstreamMode = responsesWebsocketUpstreamModeUnknown
@@ -1300,6 +1309,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			cliCtx = cliproxyexecutor.WithLocalWebsocketTurnTracker(cliCtx)
 			cliCtx = cliproxyexecutor.WithDuplexWebsocketTerminalErrorTracker(cliCtx)
 			cliCtx = cliproxyexecutor.WithWebsocketInputEpoch(cliCtx, &inputEpoch, msgEpoch)
+			turnDisconnectState := &responsesWebsocketActiveTurnDisconnectState{
+				modelName: modelName, requestJSON: requestJSON, headers: c.Request.Header.Clone(),
+				nativeWebsocketPassthrough: nativeWebsocketPassthrough, requestRequiresCurrentUpstreamSocket: requestRequiresCurrentUpstreamWebsocket,
+			}
 			if duplexInput != nil {
 				cliCtx = cliproxyexecutor.WithWebsocketInput(cliCtx, duplexInput)
 				cliCtx = cliproxyexecutor.WithWebsocketAuthCheck(cliCtx, func(authID string) bool {
@@ -1316,6 +1329,16 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						}
 					}
 					if errAuth == nil {
+						turnFiles, failure := h.responseFiles(executionParent, upgradeRequest.Header, turnPayload)
+						errAuth = failure
+						if failure == nil && turnFiles.AuthID != "" {
+							current := turnDisconnectState.lastAttemptedAuthID.Load()
+							if current == nil || *current != turnFiles.AuthID || turnFiles.Project != files.Project || turnFiles.Organization != files.Organization {
+								errAuth = fileConflict()
+							}
+						}
+					}
+					if errAuth == nil {
 						return nil, nil
 					}
 					return buildResponsesWebsocketErrorPayload(errAuth)
@@ -1326,14 +1349,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 			cliCtx = handlers.WithExecutionSessionID(cliCtx, passthroughSessionID)
 			disconnectCtx := context.WithoutCancel(cliCtx)
-			turnDisconnectState := &responsesWebsocketActiveTurnDisconnectState{
-				ctx:                                  disconnectCtx,
-				modelName:                            modelName,
-				requestJSON:                          requestJSON,
-				headers:                              c.Request.Header.Clone(),
-				nativeWebsocketPassthrough:           nativeWebsocketPassthrough,
-				requestRequiresCurrentUpstreamSocket: requestRequiresCurrentUpstreamWebsocket,
-			}
+			turnDisconnectState.ctx = disconnectCtx
 			if initialTarget, ok := h.ResolveExecutionPoolTarget(disconnectCtx, h.HandlerType(), modelName, requestJSON); ok {
 				captured := initialTarget
 				turnDisconnectState.poolTarget.Store(&captured)
@@ -1417,7 +1433,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					lossWriteErr = writeResponsesWebsocketUpstreamLoss(writer, wsTimelineLog, errMsg)
 					return true
 				}
-				if coreauth.IsContinuityTerminatedError(errMsg.Error) {
+				if files.AuthID != "" || coreauth.IsContinuityTerminatedError(errMsg.Error) {
 					return false
 				}
 				reconcileTerminalCooldown := func() {

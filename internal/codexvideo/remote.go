@@ -1,6 +1,6 @@
 // Package codexvideo talks to the ChatGPT-hosted Codex Apps video tool.
 //
-// The wire protocol follows openai/codex rust-v0.177.4:
+// The upload protocol follows openai/codex 8eb11e41:
 // codex-rs/codex-api/src/files.rs for uploads and the streamable HTTP MCP
 // client used for the host-owned codex_apps server (codex-mcp).
 package codexvideo
@@ -75,7 +75,7 @@ var (
 	}
 )
 
-// Remote uploads videos and views frames through the ChatGPT Codex backend.
+// Remote uploads files and views video frames through the ChatGPT Codex backend.
 type Remote struct {
 	Client    *http.Client
 	Token     string
@@ -85,69 +85,11 @@ type Remote struct {
 // Upload stores data as a Codex file and returns its sediment:// reference.
 // A non-empty model attributes the upload to the video_view action.
 func (r Remote) Upload(ctx context.Context, data []byte, model string) (string, error) {
-	if err := r.checkAuth(); err != nil {
-		return "", err
-	}
-	if len(data) == 0 {
-		return "", errors.New("codexvideo: empty upload")
-	}
-	if len(data) > uploadLimit {
-		return "", fmt.Errorf("codexvideo: video is too large: %d bytes exceeds the limit of %d bytes", len(data), uploadLimit)
-	}
-	client := r.httpClient()
-
-	createDoc := ojson.NewDocString(`{}`)
-	if err := setAll(createDoc,
-		"file_name", videoFileName(data),
-		"file_size", len(data),
-		"use_case", fileUseCase,
-	); err != nil {
-		return "", err
-	}
-	if model = strings.TrimSpace(model); model != "" {
-		if err := setAll(createDoc,
-			"codex_connector_id", videoConnectorID,
-			"codex_action_name", videoViewAction,
-			"codex_model", model,
-		); err != nil {
-			return "", err
-		}
-	}
-	createBody := createDoc.Bytes()
-	created, err := r.postBackendJSON(ctx, client, filesURL, createBody)
+	file, err := r.UploadFile(ctx, videoFileName(data), bytes.NewReader(data), int64(len(data)), model)
 	if err != nil {
 		return "", err
 	}
-	var createResp struct {
-		FileID             string            `json:"file_id"`
-		UploadURL          string            `json:"upload_url"`
-		UploadHeaders      map[string]string `json:"upload_headers"`
-		PDFC2PAReservation bool              `json:"pdf_c2pa_reservation"`
-	}
-	if err = json.Unmarshal(created, &createResp); err != nil {
-		return "", fmt.Errorf("codexvideo: decode file create response: %w", err)
-	}
-	if !validFileID(createResp.FileID) {
-		return "", errors.New("codexvideo: file create response has an invalid file_id")
-	}
-	uploadURL, err := validateUploadURL(createResp.UploadURL)
-	if err != nil {
-		return "", err
-	}
-	if err = putBlob(ctx, client, uploadURL, createResp.UploadHeaders, data); err != nil {
-		return "", err
-	}
-
-	finalizeDoc := ojson.NewDocString(`{}`)
-	if createResp.PDFC2PAReservation {
-		if err = finalizeDoc.SetRawBytes("pdf_c2pa_create_request", createBody); err != nil {
-			return "", fmt.Errorf("codexvideo: build finalize request: %w", err)
-		}
-	}
-	if err = r.finalize(ctx, client, createResp.FileID, finalizeDoc.Bytes()); err != nil {
-		return "", err
-	}
-	return fileURIPrefix + createResp.FileID, nil
+	return fileURIPrefix + file.ID, nil
 }
 
 // View returns up to 12 frames of ref between start and end as image data URLs, in order.
@@ -239,78 +181,22 @@ func (r Remote) setAuthHeaders(header http.Header) {
 	}
 }
 
-func (r Remote) postBackendJSON(ctx context.Context, client *http.Client, target string, body []byte) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("codexvideo: build request: %w", err)
-	}
-	r.setAuthHeaders(req.Header)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("codexvideo: request %s: %w", target, err)
-	}
-	defer closeBody(resp)
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, upstreamStatus{code: resp.StatusCode, beforeUpload: target == filesURL}
-	}
-	payload, err := readLimited(resp.Body, maxJSONResponseBytes)
-	if err != nil {
-		return nil, fmt.Errorf("codexvideo: read %s response: %w", target, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("codexvideo: request %s failed with status %d: %s", target, resp.StatusCode, errorBody(payload))
-	}
-	return payload, nil
-}
-
-func (r Remote) finalize(ctx context.Context, client *http.Client, fileID string, body []byte) error {
-	target := filesURL + "/" + fileID + "/uploaded"
-	for {
-		payload, err := r.postBackendJSON(ctx, client, target, body)
-		if err != nil {
-			return err
-		}
-		var status struct {
-			Status       string `json:"status"`
-			DownloadURL  string `json:"download_url"`
-			ErrorMessage string `json:"error_message"`
-		}
-		if err = json.Unmarshal(payload, &status); err != nil {
-			return fmt.Errorf("codexvideo: decode finalize response: %w", err)
-		}
-		switch status.Status {
-		case "success":
-			if status.DownloadURL == "" {
-				return fmt.Errorf("codexvideo: upload for %s failed: missing download_url", fileID)
-			}
-			return nil
-		case "retry":
-			if err = sleepContext(ctx, finalizeRetryDelay); err != nil {
-				return err
-			}
-		default:
-			message := status.ErrorMessage
-			if message == "" {
-				message = "upload finalization returned an error"
-			}
-			return fmt.Errorf("codexvideo: upload for %s failed: %s", fileID, message)
-		}
-	}
-}
-
 // putBlob sends the bytes to the signed upload URL without ChatGPT credentials.
 // Errors name only the host: the URL query carries the upload signature.
 func putBlob(ctx context.Context, client *http.Client, target *url.URL, uploadHeaders map[string]string, data []byte) error {
+	return putFileBlob(ctx, client, target, uploadHeaders, bytes.NewReader(data), int64(len(data)))
+}
+
+func putFileBlob(ctx context.Context, client *http.Client, target *url.URL, uploadHeaders map[string]string, data io.ReaderAt, size int64) error {
 	host := target.Hostname()
 	started := nowFunc()
 	for attempt := 1; ; attempt++ {
 		requestID := uuid.NewString()
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), bytes.NewReader(data))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, target.String(), io.NewSectionReader(data, 0, size))
 		if err != nil {
 			return fmt.Errorf("codexvideo: build blob upload request for %s", host)
 		}
-		req.ContentLength = int64(len(data))
+		req.ContentLength = size
 		req.Header.Set("x-ms-blob-type", "BlockBlob")
 		req.Header.Set("x-ms-client-request-id", requestID)
 		for name, value := range uploadHeaders {

@@ -30,8 +30,8 @@ import (
 )
 
 func TestFilesAreNotCapturedForRequestLogs(t *testing.T) {
-	if shouldLogRequest("/v1/files") || !shouldLogRequest("/v1/responses") {
-		t.Fatal("exclude file uploads, not ordinary requests")
+	if shouldLogRequest("/v1/files") || shouldLogRequest("/v1/files/file-1/content") || shouldLogRequest("/v1/files/file-1") || !shouldLogRequest("/v1/responses") {
+		t.Fatal("exclude the Files resource, not ordinary requests")
 	}
 }
 

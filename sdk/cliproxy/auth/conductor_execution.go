@@ -1970,7 +1970,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 	tried := make(map[string]struct{})
 	// Exclude incompatible credentials before scheduling. An API key must not
 	// consume a retry slot or receive a request containing a video.
-	if codexvideo.File(ctx) != nil {
+	if codexvideo.HasFile(ctx) {
 		if homeMode || len(providers) != 1 || providers[0] != "codex" {
 			return cliproxyexecutor.Response{}, codexvideo.ErrUnsupported
 		}

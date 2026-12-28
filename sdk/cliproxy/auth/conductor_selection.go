@@ -3660,6 +3660,11 @@ func (m *Manager) pickAndAcquireNextMixed(ctx context.Context, providers []strin
 			}
 			return nil, nil, "", nil, errPick
 		}
+		// A session retry may release an ordinary pin, but upstream file IDs
+		// must never be replayed against another credential.
+		if scope, ok := FilesScopeFromContext(ctx); ok && scope.AuthID != "" && (auth == nil || auth.ID != scope.AuthID) {
+			return nil, nil, "", nil, &Error{HTTPStatus: 409, Code: "file_credential_conflict", Message: "File references require the original upstream credential"}
+		}
 		if m != nil && m.HomeEnabled() {
 			return auth, executor, provider, nil, nil
 		}

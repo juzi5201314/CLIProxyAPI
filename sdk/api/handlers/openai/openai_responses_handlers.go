@@ -22,7 +22,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
@@ -1022,7 +1021,7 @@ func responsesSSEDataEndsInsideJSONString(chunk []byte) bool {
 type OpenAIResponsesAPIHandler struct {
 	*handlers.BaseAPIHandler
 	AccessManager *sdkaccess.Manager
-	videos        *codexvideo.Store
+	files         *fileBindings
 }
 
 // NewOpenAIResponsesAPIHandler creates a new OpenAIResponses API handlers instance.
@@ -1036,7 +1035,7 @@ type OpenAIResponsesAPIHandler struct {
 func NewOpenAIResponsesAPIHandler(apiHandlers *handlers.BaseAPIHandler) *OpenAIResponsesAPIHandler {
 	return &OpenAIResponsesAPIHandler{
 		BaseAPIHandler: apiHandlers,
-		videos:         codexvideo.NewStore(),
+		files:          newFileBindings(),
 	}
 }
 
@@ -1168,7 +1167,12 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
 		return
 	}
 
-	if h.handleVideo(c, rawJSON) {
+	files, failure := h.responseFiles(c.Request.Context(), c.Request.Header, rawJSON)
+	if failure != nil {
+		h.WriteErrorResponse(c, failure)
+		return
+	}
+	if files.ChatGPT && h.handleVideo(c, files.withContext(c.Request.Context()), rawJSON) {
 		return
 	}
 	rawJSON = h.prepareCodexRequestPayload(c, rawJSON)
@@ -1176,9 +1180,9 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
 	// Check if the client requested a streaming response.
 	streamResult := ojson.GetBytesNoCopy(rawJSON, "stream")
 	if streamResult.Type == ojson.True {
-		h.handleStreamingResponse(c, rawJSON)
+		h.handleStreamingResponse(c, rawJSON, files)
 	} else {
-		h.handleNonStreamingResponse(c, rawJSON)
+		h.handleNonStreamingResponse(c, rawJSON, files)
 	}
 
 }
@@ -1218,9 +1222,14 @@ func (h *OpenAIResponsesAPIHandler) Compact(c *gin.Context) {
 		rawJSON = doc.Bytes()
 	}
 
+	files, failure := h.responseFiles(c.Request.Context(), c.Request.Header, rawJSON)
+	if failure != nil {
+		h.WriteErrorResponse(c, failure)
+		return
+	}
 	c.Header("Content-Type", "application/json")
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, files.withContext(context.Background()))
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "responses/compact")
 	stopKeepAlive()
@@ -1241,11 +1250,11 @@ func (h *OpenAIResponsesAPIHandler) Compact(c *gin.Context) {
 // Parameters:
 //   - c: The Gin context containing the HTTP request and response
 //   - rawJSON: The raw JSON bytes of the OpenAIResponses-compatible request
-func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSON []byte) {
+func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, rawJSON []byte, files responseFiles) {
 	c.Header("Content-Type", "application/json")
 
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
-	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
+	cliCtx, cliCancel := h.GetContextWithCancel(h, c, files.withContext(context.Background()))
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 
 	resp, upstreamHeaders, errMsg := h.ExecuteWithAuthManager(cliCtx, h.HandlerType(), modelName, rawJSON, "")
@@ -1267,7 +1276,7 @@ func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, r
 // Parameters:
 //   - c: The Gin context containing the HTTP request and response
 //   - rawJSON: The raw JSON bytes of the OpenAIResponses-compatible request
-func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byte) {
+func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byte, files responseFiles) {
 	// Get the http.Flusher interface to manually flush the response.
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
@@ -1282,7 +1291,7 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 
 	// New core execution path
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
-	deliveryCtx, finishDelivery := usage.WithStreamDelivery(context.Background())
+	deliveryCtx, finishDelivery := usage.WithStreamDelivery(files.withContext(context.Background()))
 	defer finishDelivery(context.Canceled)
 	cliCtx, cancelExecution := h.GetContextWithCancel(h, c, deliveryCtx)
 	cliCancel := func(err error) {

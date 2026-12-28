@@ -15,8 +15,9 @@ import (
 type fileKey struct{}
 
 type stagedFile struct {
-	id   string
-	data []byte
+	id     string
+	data   []byte
+	remote bool
 }
 
 func WithFile(ctx context.Context, id string, data []byte) context.Context {
@@ -32,6 +33,25 @@ func fileFromContext(ctx context.Context) stagedFile {
 }
 
 func File(ctx context.Context) []byte { return fileFromContext(ctx).data }
+
+// WithRemoteFile attaches a real, already finalized ChatGPT file to a turn.
+func WithRemoteFile(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, fileKey{}, stagedFile{id: id, remote: true})
+}
+
+// RemoteFileID returns the upstream reference without exposing upload credentials.
+func RemoteFileID(ctx context.Context) string {
+	if file := fileFromContext(ctx); file.remote {
+		return file.id
+	}
+	return ""
+}
+
+// HasFile includes both SDK-provided bytes and finalized ChatGPT uploads.
+func HasFile(ctx context.Context) bool {
+	file := fileFromContext(ctx)
+	return file.data != nil || file.remote
+}
 
 // Reference recognizes the hosted subset only. Unrelated Responses requests
 // (including functions named video_read) must keep their existing route.
@@ -141,7 +161,7 @@ func (t *Turn) Prepare(ctx context.Context, doc *ojson.Doc) error {
 func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) ([]byte, error)) (out []byte, errRun error) {
 	// Interceptors can rewrite the request after the caller-scoped lookup.
 	file := fileFromContext(ctx)
-	if id, matched, errRef := Reference(body); !matched || errRef != nil || len(file.data) == 0 || id != file.id {
+	if id, matched, errRef := Reference(body); !matched || errRef != nil || (!file.remote && len(file.data) == 0) || (file.remote && !validFileID(id)) || id != file.id {
 		return nil, turnError{"invalid hosted video request"}
 	}
 	doc := ojson.NewDoc(body)
@@ -164,6 +184,9 @@ func Run(ctx context.Context, body []byte, v Viewer, infer func([]byte, *Turn) (
 		return nil, err
 	}
 	turn := &Turn{viewer: v}
+	if file.remote {
+		turn.ref = fileURIPrefix + file.id
+	}
 	// A local failure while assembling a later turn must not replay an upload either.
 	defer func() {
 		if errRun != nil {

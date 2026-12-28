@@ -119,7 +119,7 @@ func (e *CodexExecutor) shouldCompactCompatResponsesTrigger(isCompat bool, req c
 
 func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = e.withCodexExtraUserAgents(ctx)
-	if codexvideo.File(ctx) == nil {
+	if !codexvideo.HasFile(ctx) {
 		return e.executeTurn(ctx, auth, req, opts, nil)
 	}
 	// Bind upload, viewing and inference to this exact OAuth selection. In

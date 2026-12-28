@@ -79,7 +79,7 @@ func (e *OpenAICompatExecutor) PrepareRequest(req *http.Request, auth *cliproxya
 	if req == nil {
 		return nil
 	}
-	_, apiKey := e.resolveCredentials(auth)
+	_, apiKey := e.requestCredentials(req.Context(), auth)
 	if strings.TrimSpace(apiKey) != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
@@ -116,7 +116,7 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
 	}
-	baseURL, apiKey := e.resolveCredentials(auth)
+	baseURL, apiKey := e.requestCredentials(ctx, auth)
 	compat := e.resolveCompatConfig(auth, req)
 	return e.executeWithCredentials(ctx, auth, req, opts, baseURL, apiKey, compat)
 }
@@ -152,6 +152,11 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("openai")
 	endpoint := "/chat/completions"
+	fileScope, hasFiles := cliproxyauth.FilesScopeFromContext(ctx)
+	// Chat Completions translation cannot represent Responses file references.
+	if hasFiles && from == sdktranslator.FormatOpenAIResponse {
+		to, endpoint = from, "/responses"
+	}
 	if opts.Alt == "responses/compact" {
 		to = sdktranslator.FromString("openai-response")
 		endpoint = "/responses/compact"
@@ -177,10 +182,10 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
-	if helps.ShouldNormalizeOpenAIToolResultsForModel(compat, baseModel, requestedModel) {
+	if to == sdktranslator.FormatOpenAI && helps.ShouldNormalizeOpenAIToolResultsForModel(compat, baseModel, requestedModel) {
 		helps.NormalizeOpenAIToolResultsTextOnlyDoc(doc)
 	}
-	if opts.Alt != "responses/compact" {
+	if to == sdktranslator.FormatOpenAI {
 		useMCT := helps.ShouldUseMaxCompletionTokensForModel(compat, baseModel, requestedModel)
 		helps.NormalizeOpenAIMaxTokensDoc(doc, useMCT)
 		if err = e.applyPromptCacheKeyWithCompatDoc(ctx, auth, compat, from, baseModel, req, opts, doc); err != nil {
@@ -208,6 +213,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	if auth != nil {
 		attrs = auth.Attributes
 	}
+	fileScope.ApplyHeaders(httpReq.Header)
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -378,7 +384,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
 	}
-	baseURL, apiKey := e.resolveCredentials(auth)
+	baseURL, apiKey := e.requestCredentials(ctx, auth)
 	compat := e.resolveCompatConfig(auth, req)
 	return e.executeStreamWithCredentials(ctx, auth, req, opts, baseURL, apiKey, compat)
 }
@@ -407,6 +413,12 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	from := opts.SourceFormat
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	to := sdktranslator.FromString("openai")
+	fileScope, hasFiles := cliproxyauth.FilesScopeFromContext(ctx)
+	nativeFiles := hasFiles && from == sdktranslator.FormatOpenAIResponse
+	endpoint := "/chat/completions"
+	if nativeFiles {
+		to, endpoint = from, "/responses"
+	}
 	originalPayloadSource := req.Payload
 	if len(opts.OriginalRequest) > 0 {
 		originalPayloadSource = opts.OriginalRequest
@@ -428,10 +440,10 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
-	if helps.ShouldNormalizeOpenAIToolResultsForModel(compat, baseModel, requestedModel) {
+	if !nativeFiles && helps.ShouldNormalizeOpenAIToolResultsForModel(compat, baseModel, requestedModel) {
 		helps.NormalizeOpenAIToolResultsTextOnlyDoc(doc)
 	}
-	if opts.Alt != "responses/compact" {
+	if !nativeFiles && opts.Alt != "responses/compact" {
 		useMCT := helps.ShouldUseMaxCompletionTokensForModel(compat, baseModel, requestedModel)
 		helps.NormalizeOpenAIMaxTokensDoc(doc, useMCT)
 		if err = e.applyPromptCacheKeyWithCompatDoc(ctx, auth, compat, from, baseModel, req, opts, doc); err != nil {
@@ -441,9 +453,11 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 
 	// Request usage data in the final streaming chunk so that token statistics
 	// are captured even when the upstream is an OpenAI-compatible provider.
-	helps.SetBoolIfDifferentDoc(doc, "stream_options.include_usage", true)
+	if !nativeFiles {
+		helps.SetBoolIfDifferentDoc(doc, "stream_options.include_usage", true)
+	}
 
-	url := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
+	url := strings.TrimSuffix(baseURL, "/") + endpoint
 	helps.ApplyPayloadConfigWithRequestAndAuthDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth)
 	translated = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
@@ -460,6 +474,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	if auth != nil {
 		attrs = auth.Attributes
 	}
+	fileScope.ApplyHeaders(httpReq.Header)
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
@@ -517,7 +532,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		var param any
 		var patch helps.OpenAICompatApplyPatch
 		translationCtx := ctx
-		if responseFormat == sdktranslator.FormatOpenAIResponse {
+		if !nativeFiles && responseFormat == sdktranslator.FormatOpenAIResponse {
 			translationCtx = context.WithValue(ctx, translatorcommon.ChatApplyPatchKey{}, &patch)
 		}
 		helps.InitializeApplyPatchStream(translationCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
@@ -621,6 +636,25 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 				}
 			}
 
+			if nativeFiles && !isDone {
+				streamUsage.ObserveResponsesStream(dataPayload)
+				helps.ObserveResponsesTokenEvent(reporter, dataPayload)
+				kind := ojson.GetBytesNoCopy(dataPayload, "type").String()
+				var line []byte
+				if eventName != "" {
+					line = append(line, "event: "+eventName+"\n"...)
+				}
+				line = append(line, "data: "...)
+				line = append(line, dataPayload...)
+				if deliverTranslated([][]byte{append(line, '\n', '\n')}) {
+					return true
+				}
+				if kind == "response.completed" || kind == "response.incomplete" {
+					seenDone, terminalDelivered = true, true
+					return true
+				}
+				return false
+			}
 			// Observe complete upstream frames before translation or downstream backpressure.
 			if !isDone && len(dataLines) > 1 {
 				streamUsage.ObserveOpenAIStream(dataPayload)
@@ -643,7 +677,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			streamUsage.ObserveOpenAIStream(line)
+			if !nativeFiles {
+				streamUsage.ObserveOpenAIStream(line)
+			}
 			trimmedLine := bytes.TrimSpace(line)
 			if len(trimmedLine) == 0 {
 				if processFrame() {
@@ -1284,6 +1320,21 @@ func (e *OpenAICompatExecutor) applyPromptCacheKeyWithCompatDoc(ctx context.Cont
 	promptCacheKey := uuid.NewSHA1(uuid.NameSpaceOID, []byte(identity)).String()
 	helps.SetStringIfDifferentDoc(doc, "prompt_cache_key", promptCacheKey)
 	return nil
+}
+
+// Only file requests use native Responses on the compatibility executor.
+func (e *OpenAICompatExecutor) requestCredentials(ctx context.Context, a *cliproxyauth.Auth) (baseURL, token string) {
+	baseURL, token = e.resolveCredentials(a)
+	if _, files := cliproxyauth.FilesScopeFromContext(ctx); !files || a == nil {
+		return
+	}
+	if baseURL == "" && strings.EqualFold(a.Provider, "openai") {
+		baseURL = defaultOpenAISIWCBaseURL
+	}
+	if token == "" && a.AuthKind() == cliproxyauth.AuthKindOAuth {
+		token, _ = a.Metadata["access_token"].(string)
+	}
+	return
 }
 
 func (e *OpenAICompatExecutor) resolveCredentials(auth *cliproxyauth.Auth) (baseURL, apiKey string) {

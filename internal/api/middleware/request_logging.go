@@ -674,7 +674,7 @@ func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bo
 // Skip management endpoints and media uploads to avoid leaking sensitive data.
 func shouldLogRequest(path string) bool {
 	// Never spool uploaded media, including on malformed multipart requests.
-	if path == "/v1/files" {
+	if path == "/v1/files" || strings.HasPrefix(path, "/v1/files/") {
 		return false
 	}
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/management") {

@@ -19,8 +19,6 @@ import (
 
 // SDKConfig represents the application's configuration, loaded from a YAML file.
 type SDKConfig struct {
-	// CodexVideo enables temporary MP4 uploads and server-side Responses video reads.
-	CodexVideo bool `yaml:"codex-video,omitempty" json:"codex-video,omitempty"`
 
 	// MaxRequestBodyBytes limits the size (in bytes) of incoming HTTP request bodies.
 	// Values <= 0 disable the limit (default).

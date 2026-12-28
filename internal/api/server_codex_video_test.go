@@ -22,7 +22,7 @@ import (
 
 type videoRouteExecutor struct {
 	codexSearchCaptureExecutor
-	media    []byte
+	fileID   string
 	selected string
 	model    string
 	delay    time.Duration
@@ -31,7 +31,7 @@ type videoRouteExecutor struct {
 func (e *videoRouteExecutor) Execute(ctx context.Context, a *auth.Auth, req core.Request, _ core.Options) (core.Response, error) {
 	e.model = req.Model
 	e.selected = a.ID
-	e.media = codexvideo.File(ctx)
+	e.fileID = codexvideo.RemoteFileID(ctx)
 	if e.delay > 0 {
 		<-time.After(e.delay)
 	}
@@ -39,8 +39,8 @@ func (e *videoRouteExecutor) Execute(ctx context.Context, a *auth.Auth, req core
 }
 
 func TestVideoFileToResponses(t *testing.T) {
-	cfg, err := config.ParseConfigBytes([]byte("config-version: 8\nmultimedia:\n  codex-video: true\n"))
-	if err != nil || !cfg.CodexVideo {
+	cfg, err := config.ParseConfigBytes([]byte("config-version: 8\n"))
+	if err != nil {
 		t.Fatalf("v8 config: %v", err)
 	}
 	cfg.APIKeys = []string{"video-test-one", "video-test-two"}
@@ -61,11 +61,52 @@ func TestVideoFileToResponses(t *testing.T) {
 	}
 	registry.GetGlobalRegistry().RegisterClient(a.ID, "codex", []*registry.ModelInfo{{ID: "gpt-6.3-astra"}})
 	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+	var uploaded []byte
+	var deleted bool
+	s.handlers.AuthManager.SetRoundTripperProvider(filesTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "GET" && r.URL.Host == "media.blob.core.windows.net" {
+			if r.Header.Get("Authorization") != "" || r.Header.Get("ChatGPT-Account-ID") != "" || r.URL.Path != "/download" || r.URL.Query().Get("sig") != "secret" {
+				t.Error("wrong signed content request")
+			}
+			return fileReply(200, string(uploaded)), nil
+		}
+		if r.Method == "PUT" {
+			if r.Header.Get("Authorization") != "" || r.Header.Get("ChatGPT-Account-ID") != "" || r.URL.Host != "media.blob.core.windows.net" {
+				t.Fatal("credentials on blob request")
+			}
+			uploaded, err = io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return fileReply(201, ""), nil
+		}
+		if r.URL.Host != "chatgpt.com" || r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("ChatGPT-Account-ID") != "fixture" {
+			t.Fatal("wrong OAuth upload target")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /backend-api/files":
+			body, errRead := io.ReadAll(r.Body)
+			if errRead != nil || ojson.GetBytesNoCopy(body, "use_case").String() != "codex" || ojson.GetBytesNoCopy(body, "file_name").String() != "test.mp4" {
+				t.Fatalf("unexpected file creation: %s", body)
+			}
+			return fileReply(200, `{"file_id":"file_control","upload_url":"https://media.blob.core.windows.net/video?sig=secret"}`), nil
+		case "POST /backend-api/files/file_control/uploaded":
+			return fileReply(200, `{"status":"success","download_url":"https://media.blob.core.windows.net/download?sig=secret"}`), nil
+		case "GET /backend-api/files/file_control/content":
+			return fileReply(404, `{"detail":"Not Found"}`), nil
+		case "DELETE /backend-api/files/file_control":
+			deleted = true
+			return fileReply(200, `{"object":"file","deleted":true,"id":"file_control"}`), nil
+		}
+		t.Fatalf("unexpected upstream request: %s", r.URL.Path)
+		return nil, nil
+	}))
 	request := func(method, path, key, mime string, body io.Reader, code int) string {
 		req := httptest.NewRequest(method, path, body)
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set("Content-Type", mime)
 		w := httptest.NewRecorder()
+		req.Header.Set("X-CPA-Files-Auth-Kind", "oauth")
 		s.engine.ServeHTTP(w, req)
 		if w.Code != code {
 			t.Fatalf("%s %s: want %d got %d: %s", method, path, code, w.Code, w.Body.String())
@@ -100,11 +141,14 @@ func TestVideoFileToResponses(t *testing.T) {
 	request("POST", "/v1/files", "not-authorized", form.FormDataContentType(), bytes.NewReader(b.Bytes()), 401)
 	upload := request("POST", "/v1/files", owner, form.FormDataContentType(), &b, 200)
 	id := ojson.Get(upload, "id").String()
-	if !strings.HasPrefix(id, "file-") {
+	if id != "file_control" || strings.Contains(upload, "secret") {
 		t.Fatal(upload)
 	}
+	if got := request("GET", "/v1/files/"+id+"/content", other, "", nil, 200); !bytes.Equal([]byte(got), media) {
+		t.Fatal("upstream content was not returned")
+	}
 	prompt := `{"model":"gpt-6.3-astra","tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"` + id + `"},{"type":"input_text","text":"What changes?"}]}]}`
-	request("POST", "/v1/responses", other, "application/json", strings.NewReader(prompt), 404)
+	request("POST", "/v1/responses", other, "application/json", strings.NewReader(prompt), 200)
 	request("POST", "/v1/responses", owner, "application/json", strings.NewReader(prompt), 200)
 	const suffixed = "gpt-6.3-astra(high)"
 	request("POST", "/v1/responses", owner, "application/json", strings.NewReader(strings.Replace(prompt, "gpt-6.3-astra", suffixed, 1)), 200)
@@ -114,8 +158,8 @@ func TestVideoFileToResponses(t *testing.T) {
 	if exec.selected != a.ID {
 		t.Fatalf("video routed to %s", exec.selected)
 	}
-	if !bytes.Equal(exec.media, media) {
-		t.Fatal("selected executor did not receive the uploaded bytes")
+	if !bytes.Equal(uploaded, media) || exec.fileID != id {
+		t.Fatal("selected executor did not reuse the uploaded file")
 	}
 	synctest.Test(t, func(t *testing.T) {
 		exec.delay = 2200 * time.Millisecond
@@ -129,5 +173,7 @@ func TestVideoFileToResponses(t *testing.T) {
 		}
 	})
 	request("DELETE", "/v1/files/"+id, owner, "", nil, 200)
-	request("POST", "/v1/responses", owner, "application/json", strings.NewReader(prompt), 404)
+	if !deleted {
+		t.Fatal("delete did not reach upstream")
+	}
 }

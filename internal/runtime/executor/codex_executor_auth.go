@@ -486,6 +486,10 @@ func codexCredsForRequest(ctx context.Context, a *cliproxyauth.Auth, clientHeade
 	}
 	if a.Attributes != nil {
 		apiKey = a.Attributes["api_key"]
+		// A default API-key Files upload belongs to the public API, not ChatGPT.
+		if _, files := cliproxyauth.FilesScopeFromContext(ctx); files && apiKey != "" && strings.TrimSpace(baseURL) == "" {
+			baseURL = defaultOpenAISIWCBaseURL
+		}
 	}
 	if apiKey == "" && a.Metadata != nil {
 		if v, ok := a.Metadata["access_token"].(string); ok {

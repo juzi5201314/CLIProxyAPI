@@ -87,7 +87,7 @@ func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if codexvideo.File(ctx) == nil {
+	if !codexvideo.HasFile(ctx) {
 		if codexShouldUseWebsockets(ctx, auth, opts) {
 			return e.wsExec.Execute(ctx, auth, req, opts)
 		}
