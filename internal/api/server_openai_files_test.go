@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
@@ -376,4 +377,58 @@ func TestOpenAIFilesNativeCompatResponses(t *testing.T) {
 	conflict := httptest.NewRequest("DELETE", "/v1/files/file-doc", nil)
 	conflict.Header.Set("OpenAI-Project", "proj-other")
 	testFileRequest(t, s, conflict, "client", 409)
+}
+
+func TestCodexAPIKeyVideoReadUsesNativeResponses(t *testing.T) {
+	const model = "files-video-test"
+	cfg := &config.Config{SDKConfig: config.SDKConfig{APIKeys: []string{"client"}}}
+	cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: model}}, Params: map[string]any{"metadata.final": "applied"}}}
+	cfg.Payload.Filter = []config.PayloadFilterRule{{Models: []config.PayloadModelRule{{Name: model}}, Params: []string{"metadata.drop"}}}
+	s := newTestServerWithConfig(t, cfg)
+	m := s.handlers.AuthManager
+	m.RegisterExecutor(executor.NewCodexAutoExecutor(cfg))
+	a := &auth.Auth{ID: "video-key", Provider: "codex", Status: auth.StatusActive, Attributes: map[string]string{"api_key": "video-secret", "base_url": "https://video.invalid/v1"}}
+	if _, err := m.Register(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
+	m.SetRoundTripperProvider(filesTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host != "video.invalid" || r.Header.Get("Authorization") != "Bearer video-secret" || r.Header.Get("OpenAI-Project") != "proj-video" {
+			t.Error("video request lost the upload credential or project")
+		}
+		if r.URL.Path == "/v1/files" {
+			return fileReply(200, `{"object":"file","id":"file-video","filename":"clip.mp4"}`), nil
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/responses" || r.Header.Get("Accept") != "application/json" {
+			t.Errorf("expected JSON POST /v1/responses, got %s %s Accept=%q", r.Method, r.URL.Path, r.Header.Get("Accept"))
+		}
+		if id, matched, err := codexvideo.Reference(body); !matched || err != nil || id != "file-video" {
+			t.Errorf("invalid upstream video request: %s (%v)", body, err)
+		}
+		root := ojson.ParseBytes(body)
+		if root.Get("stream").Type != ojson.False || root.Get("store").Type != ojson.False || root.Get("model").String() != model {
+			t.Errorf("changed video request options: %s", body)
+		}
+		if root.Get("input.0.content.1.text").String() != "What changes?" || root.Get("metadata.final").String() != "applied" || root.Get("metadata.drop").Exists() {
+			t.Errorf("changed prompt or skipped payload rules: %s", body)
+		}
+		return fileReply(200, `{"object":"response","id":"resp_video","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Door opened"}]}],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}`), nil
+	}))
+	upload := testFileUpload(t, "clip.mp4", []byte("video"), map[string]string{"purpose": "user_data"})
+	upload.Header.Set("OpenAI-Project", "proj-video")
+	upload.Header.Set("X-CPA-Files-Model", model)
+	testFileRequest(t, s, upload, "client", 200)
+	body := `{"model":"` + model + `","stream":false,"store":false,"tools":[{"type":"video_read","execution":"server"}],"input":[{"role":"user","content":[{"type":"input_video_reference","execution":"server","file_id":"file-video"},{"type":"input_text","text":"What changes?"}]}],"metadata":{"drop":"value"}}`
+	post := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+	post.Header.Set("Content-Type", "application/json")
+	w := testFileRequest(t, s, post, "client", 200)
+	response := ojson.ParseBytes(w.Body.Bytes())
+	if response.Get("output.0.content.0.text").String() != "Door opened" || response.Get("usage.total_tokens").Int() != 7 {
+		t.Fatalf("wrong video response: %s", w.Body.String())
+	}
 }

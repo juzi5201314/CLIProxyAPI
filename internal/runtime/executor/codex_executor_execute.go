@@ -117,6 +117,20 @@ func (e *CodexExecutor) shouldCompactCompatResponsesTrigger(isCompat bool, req c
 	return isCompat && opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" && helps.HasResponsesCompactionTriggerRequest(req, opts)
 }
 
+func codexUsesResponsesJSON(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	if opts.Alt == "responses/compact" {
+		return true
+	}
+	if opts.Stream || opts.SourceFormat != sdktranslator.FormatOpenAIResponse || cliproxyexecutor.DownstreamWebsocket(ctx) {
+		return false
+	}
+	if _, files := cliproxyauth.FilesScopeFromContext(ctx); !files || !codexAuthUsesAPIKey(auth) {
+		return false
+	}
+	_, matched, err := codexvideo.Reference(req.Payload)
+	return matched && err == nil
+}
+
 func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = e.withCodexExtraUserAgents(ctx)
 	if !codexvideo.HasFile(ctx) {
@@ -149,8 +163,8 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, video *codexvideo.Turn) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
-	if opts.Alt == "responses/compact" {
-		return e.executeCompact(ctx, auth, req, opts)
+	if codexUsesResponsesJSON(ctx, auth, req, opts) {
+		return e.executeResponsesJSON(ctx, auth, req, opts)
 	}
 	if isCodexOpenAIImageRequest(opts) {
 		if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
@@ -628,7 +642,7 @@ func (e *CodexExecutor) executeCodexResponsesCompactionStream(ctx context.Contex
 	return &cliproxyexecutor.StreamResult{Headers: headers, Chunks: out}, nil
 }
 
-func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+func (e *CodexExecutor) executeResponsesJSON(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
@@ -680,22 +694,25 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts, auth))
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	_ = doc.Delete("stream")
-	if !codexUseSIWCForRequest(ctx, auth, opts.Headers) {
-		normalizeCodexInstructionsDoc(doc, helps.IsNativeCodexRequest(req.Payload, opts))
-	} else {
-		instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
-		hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
-		inputItems, _ = applyCodexSIWCCompactBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+	url := strings.TrimSuffix(baseURL, "/") + "/responses"
+	var optimizeMultiAgentV2 bool
+	if opts.Alt == "responses/compact" {
+		url += "/compact"
+		_ = doc.Delete("stream")
+		if !codexUseSIWCForRequest(ctx, auth, opts.Headers) {
+			normalizeCodexInstructionsDoc(doc, helps.IsNativeCodexRequest(req.Payload, opts))
+		} else {
+			instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
+			hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
+			inputItems, _ = applyCodexSIWCCompactBodyRulesDocWithItems(doc, inputItems, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+		}
+		inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
+		normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
+		helps.NormalizeCodexToolSchemasDoc(doc)
+		inputItems, optimizeMultiAgentV2 = helps.OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc, inputItems, ctx, opts.Headers, e.cfg, auth, isCompat)
+		inputItems, _ = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDocWithItems(ctx, "codex executor", doc, inputItems, isCompat, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
+		helps.StripCodexSessionInstructionMarker(doc, from)
 	}
-	inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
-	normalizeCodexParallelToolCallsDoc(doc, opts.Headers)
-	helps.NormalizeCodexToolSchemasDoc(doc)
-	inputItems, optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc, inputItems, ctx, opts.Headers, e.cfg, auth, isCompat)
-	inputItems, _ = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDocWithItems(ctx, "codex executor", doc, inputItems, isCompat, resolveResponsesSignatureTargetModel(baseModel, req, opts), baseURL)
-
-	helps.StripCodexSessionInstructionMarker(doc, from)
-	url := strings.TrimSuffix(baseURL, "/") + "/responses/compact"
 	cacheID, errCache := prepareCodexHTTPDoc(ctx, from, req, doc, inputItems, opts.Headers)
 	if errCache != nil {
 		return resp, errCache
@@ -718,7 +735,7 @@ retrySession:
 		reporter.SetTranslatedCodexRequestMetadataDoc(doc, inputItems, to.String())
 		serviceTier := codexRoutingServiceTierDoc(doc)
 		inputItems = nil
-		modelOnlyCompact := sdktranslator.Default().ModelOnlyNonStream(to, responseFormat)
+		modelOnly := sdktranslator.Default().ModelOnlyNonStream(to, responseFormat)
 		prepareHeaders := func(request *http.Request) {
 			applyCodexHeaders(request, auth, apiKey, false, e.cfg, opts.Headers)
 			applyCodexRoutingHintWithServiceTier(ctx, request.Header, auth, baseModel, serviceTier, opts.Headers)
@@ -756,7 +773,7 @@ retrySession:
 		httpClient := helps.NewUtlsHTTPClient(ctx, e.cfg, auth, 0)
 		httpClient = reporter.TrackHTTPClient(httpClient)
 		httpResp, err := doCodexRequestWithDoc(httpClient, httpReq, doc, reporter, prepareHeaders, nil)
-		if modelOnlyCompact != nil {
+		if modelOnly != nil {
 			doc = nil
 		}
 		if err != nil {
@@ -797,8 +814,8 @@ retrySession:
 		upstreamData := helps.RestoreCodexMultiAgentV2Response(data, optimizeMultiAgentV2)
 		var param any
 		var out []byte
-		if modelOnlyCompact != nil {
-			out = modelOnlyCompact(ctx, req.Model, nil, nil, upstreamData, &param)
+		if modelOnly != nil {
+			out = modelOnly(ctx, req.Model, nil, nil, upstreamData, &param)
 		} else {
 			body := docBytes(doc)
 			doc = nil

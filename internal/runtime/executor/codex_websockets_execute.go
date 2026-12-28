@@ -60,8 +60,8 @@ func (e *CodexWebsocketsExecutor) executeOnce(ctx context.Context, auth *cliprox
 	ctx = e.withCodexExtraUserAgents(ctx)
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
-	if opts.Alt == "responses/compact" {
-		return e.CodexExecutor.executeCompact(ctx, auth, req, opts)
+	if codexUsesResponsesJSON(ctx, auth, req, opts) {
+		return e.CodexExecutor.executeResponsesJSON(ctx, auth, req, opts)
 	}
 
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
