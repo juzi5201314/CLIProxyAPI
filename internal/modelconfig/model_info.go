@@ -5,21 +5,42 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/metadata"
 )
 
 // ResolveModelInfo returns a private static capability snapshot for a model name.
-// Static capabilities come from the suffix-free upstream name. Thinking passes
-// through from the client request without validation, so no thinking capability
-// is attached here.
-func ResolveModelInfo(name, modelType string) *registry.ModelInfo {
+// Static capabilities come from the suffix-free upstream name. Configured
+// capabilities describe the model, not a whitelist of client effort levels.
+func ResolveModelInfo(name, modelType string, configured ...*registry.ThinkingSupport) *registry.ModelInfo {
 	trimmedName := strings.TrimSpace(name)
 	baseName := strings.TrimSpace(thinking.ParseSuffix(trimmedName).ModelName)
+	modelType = strings.TrimSpace(modelType)
 	info := registry.LookupStaticModelInfo(baseName)
+	// Claude API keys may qualify a native model with the Anthropic namespace.
+	// Prefer an exact catalog entry and keep the configured upstream ID below.
+	if info == nil && strings.EqualFold(modelType, "claude") {
+		if nativeID, ok := strings.CutPrefix(strings.ToLower(baseName), "anthropic/"); ok && strings.HasPrefix(nativeID, "claude-") {
+			info = registry.LookupStaticModelInfoByChannel(nativeID, "claude")
+		}
+	}
 	if info == nil {
 		info = &registry.ModelInfo{}
 	}
 	info.ID = trimmedName
-	info.Type = strings.TrimSpace(modelType)
+	info.Type = modelType
+	// An endpoint belongs to its provider even when several providers use the same model ID.
+	route := registry.LookupStaticModelInfoByChannel(baseName, info.Type)
+	info.SupportsDecisions = route != nil && route.SupportsDecisions
+	info.SupportConfigurationUpdate = route != nil && route.SupportConfigurationUpdate
+	if len(configured) > 0 && configured[0] != nil {
+		normalized := metadata.NormalizeThinkingSupport(configured[0])
+		// Configured levels replace the catalog entry, but the way a known model
+		// turns thinking off is an upstream API fact, not a level choice.
+		if normalized.DisableType == "" && info.Thinking != nil {
+			normalized.DisableType = info.Thinking.DisableType
+		}
+		info.Thinking = normalized
+	}
 	info.UserDefined = false
 	return info
 }

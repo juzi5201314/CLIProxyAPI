@@ -5,6 +5,7 @@ package middleware
 
 import (
 	"bytes"
+	"compress/gzip"
 	"errors"
 	"fmt"
 	"io"
@@ -246,7 +247,7 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 			} else if writtenBuf != len(buffered) {
 				c.captureErr = io.ErrShortWrite
 			}
-			c.memBuf.Reset()
+			c.memBuf = bytes.Buffer{}
 			if c.captureErr != nil {
 				if errClose := c.file.Close(); errClose != nil {
 					c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
@@ -350,6 +351,106 @@ func (c *deferredRequestBodyCapture) statusMarker() string {
 	return strings.Join(markers, "\n")
 }
 
+type lastByteTrackingWriter struct {
+	writer   io.Writer
+	wrote    bool
+	lastByte byte
+	writeErr error
+}
+
+func (t *lastByteTrackingWriter) Write(payload []byte) (int, error) {
+	written, errWrite := t.writer.Write(payload)
+	if written > 0 {
+		t.wrote = true
+		t.lastByte = payload[written-1]
+	}
+	if errWrite != nil && t.writeErr == nil {
+		t.writeErr = errWrite
+	}
+	return written, errWrite
+}
+
+type deferredRequestBodyWriter struct {
+	source       *logging.FileBodySource
+	memBytes     []byte
+	statusMarker string
+}
+
+func (w *deferredRequestBodyWriter) WriteTo(dst io.Writer) (int64, error) {
+	if w == nil || dst == nil {
+		return 0, nil
+	}
+	var total int64
+	wroteBody := false
+	var lastByte byte
+	if w.source != nil {
+		tracker := &lastByteTrackingWriter{writer: dst}
+		n, errSource := w.source.WriteTo(tracker)
+		total += n
+		if errSource != nil {
+			if tracker.writeErr != nil {
+				return total, tracker.writeErr
+			}
+			log.WithError(errSource).Warn("failed to read deferred request body capture")
+			return total, nil
+		}
+		wroteBody = tracker.wrote
+		lastByte = tracker.lastByte
+	} else if len(w.memBytes) > 0 {
+		n, errWrite := dst.Write(w.memBytes)
+		total += int64(n)
+		if errWrite != nil {
+			return total, errWrite
+		}
+		wroteBody = true
+		lastByte = w.memBytes[len(w.memBytes)-1]
+	}
+	if w.statusMarker != "" {
+		if wroteBody && lastByte != '\n' {
+			nNL, errNL := io.WriteString(dst, "\n")
+			total += int64(nNL)
+			if errNL != nil {
+				return total, errNL
+			}
+		}
+		nMarker, errMarker := io.WriteString(dst, w.statusMarker)
+		total += int64(nMarker)
+		if errMarker != nil {
+			return total, errMarker
+		}
+	}
+	return total, nil
+}
+
+func requestContentEncoding(headers map[string][]string) string {
+	for key, values := range headers {
+		if strings.EqualFold(key, "Content-Encoding") && len(values) > 0 {
+			return values[0]
+		}
+	}
+	return ""
+}
+
+func needsRequestBodyLogDecoding(encoding string) bool {
+	encoding = strings.TrimSpace(encoding)
+	if encoding == "" || strings.EqualFold(encoding, "identity") {
+		return false
+	}
+	parts := strings.Split(encoding, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		enc := strings.ToLower(strings.TrimSpace(parts[i]))
+		switch enc {
+		case "", "identity":
+			continue
+		case "zstd", "gzip", "x-gzip":
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 func (c *deferredRequestBodyCapture) Cleanup() {
 	if c == nil {
 		return
@@ -357,7 +458,7 @@ func (c *deferredRequestBodyCapture) Cleanup() {
 	if errFinish := c.Finish(); errFinish != nil {
 		log.WithError(errFinish).Warn("failed to finish deferred request body capture")
 	}
-	c.memBuf.Reset()
+	c.memBuf = bytes.Buffer{}
 	if c.source == nil {
 		return
 	}
@@ -503,11 +604,48 @@ func decodeCapturedRequestBodyForLogWithLimit(raw []byte, encoding string, limit
 				}
 				return append(body, "[DECOMPRESSED REQUEST BODY TRUNCATED]"...)
 			}
+		case "gzip", "x-gzip":
+			decoded, truncated, errDecode := decodeCapturedGzipRequestBodyWithLimit(body, limit)
+			if errDecode != nil {
+				return raw
+			}
+			body = decoded
+			if truncated {
+				if len(body) > 0 && !bytes.HasSuffix(body, []byte("\n")) {
+					body = append(body, '\n')
+				}
+				return append(body, "[DECOMPRESSED REQUEST BODY TRUNCATED]"...)
+			}
 		default:
 			return raw
 		}
 	}
 	return body
+}
+
+func decodeCapturedGzipRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bool, error) {
+	gzReader, errNewReader := gzip.NewReader(bytes.NewReader(raw))
+	if errNewReader != nil {
+		return nil, false, fmt.Errorf("failed to create gzip request decoder: %w", errNewReader)
+	}
+	defer func() {
+		if errClose := gzReader.Close(); errClose != nil {
+			log.Warnf("failed to close gzip request decoder for request log: %v", errClose)
+		}
+	}()
+
+	var reader io.Reader = gzReader
+	if limit > 0 && limit < math.MaxInt64 {
+		reader = io.LimitReader(gzReader, limit+1)
+	}
+	decoded, errRead := io.ReadAll(reader)
+	if errRead != nil {
+		return nil, false, fmt.Errorf("failed to decode gzip request body: %w", errRead)
+	}
+	if int64(len(decoded)) > limit {
+		return decoded[:limit], true, nil
+	}
+	return decoded, false, nil
 }
 
 func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bool, error) {
@@ -533,9 +671,12 @@ func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bo
 }
 
 // shouldLogRequest determines whether the request should be logged.
-// It skips management endpoints to avoid leaking secrets but allows
-// all other routes, including module-provided ones, to honor request-log.
+// Skip management endpoints and media uploads to avoid leaking sensitive data.
 func shouldLogRequest(path string) bool {
+	// Never spool uploaded media, including on malformed multipart requests.
+	if path == "/v1/files" {
+		return false
+	}
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/management") {
 		return false
 	}

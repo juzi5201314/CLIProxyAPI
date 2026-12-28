@@ -2,6 +2,9 @@
 
 [English](README.md) | [中文](README_CN.md) | 日本語
 
+> [!WARNING]
+> CLIProxyAPI は **2027年1月1日 00:00 UTC（日本時間 09:00）** に `/v0/management` 配下の組み込み管理 API を廃止する予定です。それまでに該当する API の呼び出しを `/v8/management` に移行してください。**プラグインが定義する管理 API とプラグインのリソースパスは対象外です。**
+
 デスクトップで CLIProxyAPI を利用したい場合は、[EasyCLIProxyAPI](https://github.com/router-for-me/EasyCLIProxyAPI) デスクトップクライアントをおすすめします。グラフィカルな設定画面、自動更新、システムトレイ連携、CLIProxyAPI サービスのワンクリック起動/停止などの機能を提供します。
 
 CLIProxyAPI は、CLI向けのOpenAI/Gemini/Claude/Codex/Grok互換APIインターフェースを提供するプロキシサーバーです。
@@ -68,12 +71,12 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td>APIKEY.FUNのスポンサーシップに感謝します！APIKEY.FUNはプロフェッショナルなエンタープライズ向けAIリレーサービスで、企業および個人開発者に安定・高効率・低コストなAIモデルAPI接続サービスを提供しています。Claude、OpenAI、Geminiなどの主要人気モデルに対応し、価格は公式価格の7%から利用できます。本プロジェクトの<a href="https://apikey.fan/register?aff=CLIProxyAPI">専用リンク</a>から登録すると、さらに<b>チャージが永続的に5%割引</b>となる特別優待を受けられます。</td>
 </tr>
 <tr>
-<td width="180"><a href="https://api.fenno.ai/s/Cvf0"><img src="./assets/fennoai.png" alt="FennoAI" width="150"></a></td>
-<td>FennoAI は、安定性と効率性に優れた API リレーサービスプロバイダーで、現在は主に Codex リレーサービスを提供しています。OpenAI および Anthropic プロトコルに対応し、Codex、Claude Code、OpenCode などの主要なコーディングツールへ柔軟に接続できます。1日あたり数千億 Token 規模のエンタープライズ利用を安定して支え、国内および海外法人向けの企業間決済と請求書発行にも対応しています。FennoAI は CLIProxyAPI ユーザー限定の特典を提供しています。<a href="https://api.fenno.ai/s/Cvf0">専用リンク</a>からサブスクリプションを購入すると、わずか 1.99 ドルで 50 ドル相当の Coding Plan クレジットを獲得できます。さらに紹介報酬にも対応しており、招待した友人が購入すると最大 20% のコミッションを獲得できます。招待が多いほど、報酬も高くなります。</td>
+<td width="180"><a href="https://api.fenno.ai/s/9LRu"><img src="./assets/fennoai.png" alt="Fenno.ai" width="150"></a></td>
+<td>本プロジェクトは <strong>Fenno.ai</strong> にご支援いただいています！Fenno.ai は Codex の中継を主力とする、コーディング向けの API 中継サービスです。GPT、Claude、Grok などのコーディングモデルを1つの API キーで利用でき、OpenAI と Anthropic の両プロトコルに対応しています。Codex、Claude Code、Cline、OpenCode などの主要なコーディングツールに直接接続でき、中国国内外の法人間決済や請求書発行にも対応しています。<strong>新規ユーザーは <a href="https://api.fenno.ai/s/9LRu">1.99 米ドルで 50 米ドル相当のクレジットを試せます</a>。友人の招待で最大 20% の紹介報酬を獲得でき、招待するほど報酬が増えます。</strong></td>
 </tr>
 <tr>
 <td width="180"><a href="https://s.qiniu.com/7zUJri"><img src="./assets/qiniucloud.png" alt="Qiniu Cloud AI" width="150"></a></td>
-<td>本プロジェクトは <a href="https://s.qiniu.com/7zUJri">七牛雲AI</a> にご支援いただいています！七牛雲AI は七牛雲（02567.HK）傘下のエンタープライズ向け大規模モデル MaaS プラットフォームです。世界の主要モデル150以上をワンストップで呼び出せ、世界の主要モデルプロバイダーのプロトコルに対応し、テキスト、画像、音声、動画、ファイル処理などのフルモーダル処理能力をカバーしています。169万を超える企業および開発者ユーザーにサービスを提供しています。専用特典：企業ユーザーは <b>1,200万 Token</b> を無料で受け取れ、友人招待で最大100億 Tokenを獲得できます。</td>
+<td>本プロジェクトは <strong>七牛雲</strong> にご支援いただいています！七牛雲（02567.HK）の企業向け MaaS プラットフォームでは、世界の主要モデル150以上をワンストップで利用できます。主要モデルプロバイダーのプロトコルに対応し、テキスト、画像、音声、動画、ファイルなどを処理でき、180万人を超える企業の開発者に利用されています。<strong>新規の法人ユーザーは2,000万トークンを無料で受け取れます。年末キャンペーンでは、新規ユーザーは <a href="https://www.qiniu.com/ai/free-models/conatus-2026?utm_source=CLIProxyAPI&amp;utm_medium=oss&amp;utm_campaign=comatus_202611&amp;utm_content=readme">1日最大10億トークンを無料で利用できます</a>。</strong></td>
 </tr>
 <tr>
 <td width="180"><a href="https://cubence.com/signup?code=CLIPROXYAPI&source=cpa"><img src="./assets/cubence.png" alt="Cubence" width="150"></a></td>
@@ -84,10 +87,6 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td>Swiftproxyは、世界220以上の国と地域をカバーする9,000万以上のクリーンな住宅IPを提供し、HTTP(S)/SOCKS5、IPローテーション、Sticky Session、詳細な地域指定に対応しています。AI APIツールや自動化ワークフローが異なる地域からオンラインサービスへ安定してアクセスできるよう支援し、APIリクエスト、Webアクセス、データ収集、地域別テストなどに最適です。住宅プロキシは&#36;0.7/GBから利用でき、無料テストにも対応しています。割引コードPROXY90の使用で10%割引になります。<a href="https://www.swiftproxy.net/?code=PR67S9A95">今すぐSwiftproxyを試す</a></td>
 </tr>
 <tr>
-<td width="180"><a href="https://www.rapidproxy.io/?code=KHM9B6E6M"><img src="./assets/rapidproxy.png" alt="RapidProxy" width="150"></a></td>
-<td><a href="https://www.rapidproxy.io/?code=KHM9B6E6M">RapidProxy</a> は、自動化や複数アカウント運用向けに設計された高性能プロキシプロバイダーで、クリーンな住宅プロキシとネイティブ静的 ISP IP を提供しています。世界中に9,000万以上の住宅 IP を保有し、スマートローテーション、安定したセッション、高い同時接続性能に対応しています。Webスクレイピング、ブラウザ自動化、SNSアカウント管理、EC運用、アカウントの一括登録などに最適です。住宅プロキシはわずか &#36;0.55/GB から利用でき、トラフィックに有効期限はありません。コード RAPID10 の使用で10%割引になり、<a href="https://www.rapidproxy.io/?code=KHM9B6E6M">今すぐ無料トライアルを開始できます。</a></td>
-</tr>
-<tr>
 <td width="180"><a href="https://pateway.ai/?ch=jjvdb"><img src="./assets/patewayai.png" alt="PatewayAI" width="150"></a></td>
 <td>PatewayAI は、経験豊富な AI 開発者向けの API リレーサービスプロバイダーで、Claude および Codex シリーズのモデルを完全にサポートしています。すべてのモデルは高品質な公式チャネルから提供され、希釈や偽装は一切なく、課金明細も透明で確認可能です。エコノミーモードは公式価格のわずか5%から利用できます。<a href="https://pateway.ai/?ch=jjvdb">こちらのリンク</a>から登録するとトライアルクレジットを受け取れるほか、不定期のキャンペーンで無料クレジットを獲得できます。また、エンタープライズ級の同時接続、専用管理ダッシュボード、正式な契約書と請求書に対応し、双方に最大150米ドルが付与される紹介特典も提供しています。</td>
 </tr>
@@ -96,27 +95,20 @@ PackyCodeは当ソフトウェアのユーザーに特別割引を提供して�
 <td>kedaya.ai は、安定性と効率性に優れた AI モデル API 中継サービスプロバイダーです。Claude、GPT、Gemini、Grok、Antigravity、DeepSeek などの主要モデルをカバーし、OpenAI（Responses を含む）、Anthropic、Gemini のネイティブプロトコルに対応しているため、CLIProxyAPI、Claude Code、Codex、Gemini CLI、Grok CLI などのクライアントにシームレスに接続できます。OpenAI および Grok モデルの価格は、最安で公式価格の 0.1% から！専用リンク：<a href="https://kedaya.ai/register?aff=824X8RAHCYXM">https://kedaya.ai/register?aff=824X8RAHCYXM</a></td>
 </tr>
 <tr>
-<td width="180"><a href="https://xcode.best/register?aff=OuDv"><img src="./assets/xcode.gif" alt="Xcode" width="150"></a></td>
-<td>
-    🥚 <b>【タダポチ案件！】登録＆合言葉で $5 相当の無料クレジット + 初回チャージ 15% OFF！</b><br>
-    🚀 <b>単なる API 中継ではなく、オールインワンの Web ワークスペース：</b> フロントエンド構築不要で、Web チャット・AI 画像生成・動画生成・自動ワークフローがブラウザ上ですぐ使えます。<br>
-    ⚡ <b>主要モデル完全網羅：</b> Claude、GPT、Gemini、DeepSeek などの最先端モデルを高速集約。<br>
-    🛡️ <b>安心のサポート体制：</b> いつでも返金可能 ｜ 請求書・領収書対応 ｜ 法人・個人問わず利用可能 ｜ ユーザーの声を大切にする充実のサポート！<br><br>
-    👉 Xcode VIP 専用リンク：<a href="https://xcode.best/register?aff=OuDv">https://xcode.best</a><br>
-    💬 チケット申請用合言葉：<code>CLIProxyAPI</code>（チケット送信で即時付与）
-  </td>
+<td width="180"><a href="https://api.10dianai.com/sign-up?aff=M7Gn"><img src="./assets/10dian-api.png" alt="10dian-API" width="150"></a></td>
+<td><strong>10dian-API</strong><br>ひとつのキーで、世界中の AI を呼び出そう！<br>10dian-API は主要な AI モデルとプロトコルをひとつの API にまとめ、一般的なクライアントから利用できます。個人開発者や AI 愛好家もチームと同じ条件で利用でき、多数の同時リクエストでも安定して接続できます。料金は手頃で、課金倍率も公開しています。選んだモデルが別のモデルにすり替わることはありません。複数のチャージ方法に加え、主要な AI サブスクリプションの支払い代行にも対応しています。<br>👉 <a href="https://api.10dianai.com/sign-up?aff=M7Gn">登録はこちら</a></td>
 </tr>
 <tr>
-<td width="180"><a href="https://x.com/chenju_ai"><img src="./assets/chenju.png" alt="Chenju" width="150"></a></td>
-<td><a href="https://x.com/chenju_ai">陈局 (Chenju)</a> による本プロジェクトへのご支援に感謝します！おそらくこの欄で唯一、登録リンクもプロモーションコードもない枠です。優れたオープンソースプロジェクトには対価が支払われるべきという想いから、メンテナーに敬意を表して一杯おごります。X の <a href="https://x.com/chenju_ai">@chenju_ai</a> で気軽に雑談しましょう。</td>
+<td width="180"><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/modelgo-white.svg"><img src="./assets/modelgo-black.svg" alt="ModelGo" width="150"></picture></a></td>
+<td><a href="https://modelgo.ai/?utm_source=cliproxyapi&utm_medium=sponsorship&utm_content=readme&campaign_id=cliproxyapi&ad_group_id=readme">ModelGo</a> は、1 つの API キーで Claude、GPT、Gemini、DeepSeek などの人気モデルから、画像・音声・動画に対応した最新のマルチモーダルモデルまで利用できる AI モデル統合プラットフォームです。OpenAI と Anthropic の両 API に対応し、Claude Code、Codex、Cursor などのツールとシームレスに連携できます。サービス稼働率は 99.99% で、技術サポートは 24 時間 365 日対応です。ダッシュボードでは API 呼び出しごとの料金を確認し、予算や利用額の上限を管理できます。🎁 登録すると DeepSeek V4.1 Flash の最新版（1214）を半額で利用でき、初回チャージで最大 25 米ドルのボーナスも受け取れます。</td>
 </tr>
 <tr>
-<td width="180"><a href="https://origincoder.com/"><img src="./assets/origincoder.png" alt="OriginCoder" width="150"></a></td>
-<td><strong><a href="https://origincoder.com">OriginCoder</a>は、低遅延で安定した接続を提供し、大量の同時リクエストにも対応する企業向けAIゲートウェイです。</strong><strong>Claude MaxとGPT Proのアカウントプールは、構築から運用まですべて自社で管理。モデル本来の性能で利用できるプールを公式料金の30〜40％で提供し、各プールの性能低下の有無もリアルタイムで公開しています。</strong><strong>GPT、Claude、Grok、Gemini-4-Carbon、DeepSeekなど、世界各国の主要AIモデル</strong>に対応し、<strong>Claude CodeやCodex</strong>などの開発ツールからも利用できます。<strong>AIチャット、コーディング支援、画像生成、動画生成</strong>にも対応しています。海外を拠点に現地の法令に従ってサービスを運営しており、<strong>2025年8月のサービス開始以来、15,000を超えるお客様にご利用いただいています</strong>。料金はすべて公開しており、<strong>超過料金はかかりません。10人民元からチャージできます</strong>。<strong>24時間365日の監視、アカウントプールの冗長化、複数ノード間の自動切り替え</strong>により、アクセスが集中する時間帯も安定した接続を維持します。<a href="https://origincoder.com/monitor">サービスの稼働状況はステータスページで公開しています</a>。<strong>会話の内容は保存せず、お客様のプライバシーを守ります</strong>。<strong>法人名義でのお支払いと請求書の発行</strong>にも対応しています。カスタマーサポートへのお問い合わせには<strong>3分以内に返信</strong>し、技術チームは<strong>24時間体制で対応</strong>します。中国本土からご利用の方には、<a href="https://cn.origincoder.com">アクセスを高速化した専用サイト</a>をご用意しています。</td>
+<td width="180"><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja"><picture><source media="(prefers-color-scheme: dark)" srcset="./assets/xiuai-logo-on-dark.svg"><img src="./assets/xiuai-logo-on-light.svg" alt="XiuAI" width="150"></picture></a></td>
+<td><a href="https://xiu.ai/ja?utm_source=cliproxyapi&utm_medium=paid_collab&utm_campaign=oss_cliproxyapi_202612&utm_content=readme_ja">XiuAI</a> は、開発者やチーム向けのマルチモデル API プラットフォームです。ひとつのキーで Claude、GPT、Gemini、DeepSeek などの主要モデルへネイティブ API から接続でき、XiuAI が自社で運用する無検閲オープンソースモデルも利用できます。多くの主力モデルを提供元の公開参考価格より安く、プラットフォーム手数料なしの従量課金で提供します。無料の XIU デスクトップアプリで Claude Code と Codex をワンクリック設定でき、チームでのプロジェクト別予算・利用量管理や、企業の自社ネットワーク内への接続基盤の構築にも対応しています。</td>
 </tr>
 <tr>
-<td width="180"><a href="https://visioncoder.cn/"><img src="./assets/visioncoder.svg" alt="VisionCoder" width="150"></a></td>
-<td><strong><a href="https://visioncoder.cn/">VisionCoder</a>｜中国発の OpenRouter 型サービス。中国・海外の主要 AI モデルを、1つの API で。</strong> <strong>DeepSeek、Qwen、Kimi、GLM、GPT、Claude、Gemini、Grok</strong> に対応。複数サプライヤーから接続先を自動選択し、障害時は別の接続先へ切り替えます。<strong>失敗したリクエストは課金なし。料金を公開し、請求額の計算も確認できます。</strong> Claude Code、Codex などの開発ツールに対応し、<strong><a href="https://visioncoder.cn/me/keys">CC Switch と WorkBuddy へワンクリックでインポート</a></strong>。企業は一括購入したサブスクリプションをメンバーごとに割り当て、回収・再割り当ても可能。法人名義の銀行振込と請求書発行にも対応します。<strong>サプライヤー募集中：モデルの接続先を登録し、品質に応じてトラフィックを獲得。法人向け月次精算・利用明細の確認に対応し、ユーザーへの課金・請求書発行は VisionCoder が担当します。</strong> <a href="https://visioncoder.cn/challenge">VibeCoding チャレンジ</a>も開催。各回の賞品は <strong>合計2,350元相当の追加利用クレジット</strong>、最優秀賞は <strong>1,000元相当の追加利用クレジット</strong>。</td>
+<td width="180"><a href="https://crab-ai.net/r/CLIPROXYAPI"><img src="./assets/crab.jpeg" alt="Crab AI" width="150"></a></td>
+<td><a href="https://crab-ai.net/r/CLIPROXYAPI">Crab AI</a> は、AIモデルのAPI中継とサブスクリプション自動チャージを一元提供するプラットフォームです。1つのAPIキーでGPT・Claude・Gemini・DeepSeekなどの主要モデルにシームレス接続。正規モデル・低価格・透明なレートを徹底し、主要AIサブスクの自動チャージにも対応しています（<strong>Plus 月額115元〜</strong>、多様な決済方法に対応）。<br>👉 専用リンク：<a href="https://crab-ai.net/r/CLIPROXYAPI">新規ユーザー初回チャージ 10% OFF</a></td>
 </tr>
 </tbody>
 </table>
@@ -317,6 +309,14 @@ CLIProxyAPI のアカウントプール向けのネイティブ macOS メニュ�
 ### [Hyphantria](https://hyphantria.com)
 
 AI 支援による部品作成、リファレンスデザインの採用、および配置・配線の同時最適化を備えたネイティブ macOS 向け回路図・PCB 設計アプリ。CLIProxyAPI をネイティブサポートしており、AI 支援機能をお使いの AI プロバイダーに接続できます。
+
+### [opencode-models-discovery](https://github.com/yuhp/opencode-models-discovery)
+
+CLIProxyAPI の `/v1/models` エンドポイントからモデルを自動検出し、`opencode.json` に静的な `models` や `variants` を手書きせずに実行時注入する [OpenCode](https://opencode.ai) 向けプラグイン（`opencode-models-discovery`）。内蔵の `modelInfoFormat: "cliproxyapi"` により、`models.dev` の基本メタデータと CLIProxyAPI の `/v1/models?client_version=...` カタログを組み合わせ、コンテキスト／出力上限および `supported_reasoning_levels` 推論レベルを自動で反映します。
+
+### [CPA Deck](https://github.com/ZenithSeraph/cpa-deck)
+
+CLIProxyAPI のネイティブ API を使った Linux 向けの軽量な統合管理画面です。個人や友人同士、小規模チーム、研究室での利用を想定し、新規構築にも同一ホスト上の既存環境にも対応します。複数のプールを一元管理し、プールごとに管理者を割り当てられます。OAuth による Codex アカウントの追加、API キーの発行や利用上限の設定、利用状況の確認が可能です。Key Billing や Usage Keeper と連携し、マネージドモードでは利用枠に応じた Codex アカウントの自動停止・再開や定期メンテナンスも行えます。モデルへのリクエストは引き続き既存のゲートウェイを経由します。
 
 > [!NOTE]
 > CLIProxyAPIをベースにプロジェクトを開発した場合は、PRを送ってこのリストに追加してください。

@@ -87,6 +87,22 @@ func TestConfigSynthesizer_RequestCompressionDefaultsAndOverrides(t *testing.T) 
 	}
 }
 
+func TestClaudeCredentialCompressionTakesPrecedenceOverProvider(t *testing.T) {
+	cfg := &config.Config{ClaudeKey: []config.ClaudeKey{
+		{APIKey: "default"}, {APIKey: "auto", RequestCompression: "auto"}, {APIKey: "none", RequestCompression: "none"},
+	}}
+	cfg.Claude.UpstreamRequestCompression = true
+	auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: cfg, IDGenerator: NewStableIDGenerator()})
+	if err != nil || len(auths) != 3 {
+		t.Fatalf("Synthesize: count=%d error=%v", len(auths), err)
+	}
+	for i, want := range []string{"", "auto", "none"} {
+		if got := auths[i].RequestCompressionMode(); got != want {
+			t.Errorf("key %d: compression = %q, want %q", i, got, want)
+		}
+	}
+}
+
 func TestSynthesizeAuthFile_RequestCompressionMetadata(t *testing.T) {
 	ctx := &SynthesisContext{Now: time.Unix(1700000000, 0)}
 

@@ -10,6 +10,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/signature"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -17,8 +18,8 @@ import (
 const (
 	// GeminiInteractionsAPIRevision is the Api-Revision header required for the Interactions API.
 	GeminiInteractionsAPIRevision = "2026-05-20"
-	// StreamScannerBuffer sets the scanner buffer capacity for streaming response chunks (50MB).
-	StreamScannerBuffer = 52_428_800
+	// StreamScannerBuffer sets the scanner buffer capacity for streaming response chunks (256 MiB, matching Hub 2.36.0).
+	StreamScannerBuffer = 256 * 1024 * 1024
 )
 
 // SanitizeGeminiInteractionsUnsupportedInputIDs aligns input step IDs with the
@@ -44,6 +45,30 @@ func SanitizeGeminiInteractionsUnsupportedInputIDs(body []byte, allowVertexBareT
 // SanitizeGeminiInteractionsUnsupportedInputIDsDoc aligns input step IDs with the
 // official Gemini Interactions API schema in place on doc.
 func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVertexBareTink bool) bool {
+	return sanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, allowVertexBareTink, false)
+}
+
+// SanitizeVertexGeminiInteractionsUnsupportedInputIDs aligns input step IDs for
+// official Google Vertex AI Interactions endpoints, keeping Vertex bare-Tink
+// thought steps and dropping AI Studio protobuf-wrapped thought steps.
+func SanitizeVertexGeminiInteractionsUnsupportedInputIDs(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	doc := ojson.NewDoc(body)
+	if !SanitizeVertexGeminiInteractionsUnsupportedInputIDsDoc(doc) {
+		return body
+	}
+	return doc.Bytes()
+}
+
+// SanitizeVertexGeminiInteractionsUnsupportedInputIDsDoc aligns input step IDs
+// for official Google Vertex AI Interactions endpoints in place on doc.
+func SanitizeVertexGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc) bool {
+	return sanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, true, true)
+}
+
+func sanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVertexBareTink, rejectProtobufField2 bool) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
@@ -56,69 +81,43 @@ func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVerte
 	changed := false
 	for idx, item := range items {
 		stepPath := fmt.Sprintf("input.%d", idx)
-		stepType := item.Get("type").String()
-		if stepType == "thought" {
-			sig := strings.TrimSpace(item.Get("signature").String())
-			if sig == "" {
-				sig = strings.TrimSpace(item.Get("thought_signature").String())
-			}
-			if sig == "" {
-				sig = strings.TrimSpace(item.Get("thoughtSignature").String())
-			}
-			normalizedSig, ok := signature.CompatibleSignatureForProviderBlock(
-				signature.SignatureProviderGemini,
-				sig,
-				signature.SignatureBlockKindGeminiModelPart,
-			)
-			if !allowVertexBareTink && ok && signature.IsGeminiVertexBareTinkSignature(normalizedSig) {
-				ok = false
-			}
-			if !ok || normalizedSig == "" || signature.IsGeminiThoughtSignatureBypass(signature.SignaturePayloadWithoutProviderPrefix(normalizedSig)) {
-				// Official Gemini Interactions API rejects thought steps without a
-				// valid Gemini signature (or with foreign/corrupt base64 signatures
-				// or "content" arrays).
-				dropped[idx] = true
-				changed = true
-				continue
-			}
-			if normalizedSig != item.Get("signature").String() {
-				if errSet := doc.Set(stepPath+".signature", normalizedSig); errSet == nil {
-					changed = true
-				}
-			}
-			for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature"} {
-				if item.Get(unsupportedField).Exists() {
-					if errDel := doc.Delete(stepPath + "." + unsupportedField); errDel == nil {
-						changed = true
-					}
-				}
-			}
+		itemChanged, dropItem := sanitizeGeminiInteractionsItemDoc(doc, stepPath, item, allowVertexBareTink, rejectProtobufField2)
+		if itemChanged {
+			changed = true
+		}
+		if dropItem {
+			dropped[idx] = true
 			continue
 		}
-		if stepType == "function_call" {
-			if !item.Get("id").Exists() && item.Get("call_id").Exists() {
-				if errSet := doc.Set(stepPath+".id", item.Get("call_id").String()); errSet == nil {
-					changed = true
-				}
-			}
-			if item.Get("call_id").Exists() {
-				if errDel := doc.Delete(stepPath + ".call_id"); errDel == nil {
-					changed = true
-				}
-			}
-		} else if item.Get("id").Exists() {
-			if errDel := doc.Delete(stepPath + ".id"); errDel == nil {
-				changed = true
-			}
+		if item.Get("type").String() == "thought" {
+			continue
 		}
 		content := item.Get("content")
 		if content.IsArray() {
+			contentPath := stepPath + ".content"
+			droppedParts := make(map[int]bool)
 			for j, part := range content.Array() {
-				if part.Get("id").Exists() {
-					if errDel := doc.Delete(fmt.Sprintf("%s.content.%d.id", stepPath, j)); errDel == nil {
-						changed = true
+				partPath := fmt.Sprintf("%s.%d", contentPath, j)
+				partChanged, dropPart := sanitizeGeminiInteractionsItemDoc(doc, partPath, part, allowVertexBareTink, rejectProtobufField2)
+				if partChanged {
+					changed = true
+				}
+				if dropPart {
+					droppedParts[j] = true
+				}
+			}
+			if len(droppedParts) > 0 {
+				updatedParts := doc.Get(contentPath).Array()
+				keptParts := make([][]byte, 0, max(len(updatedParts)-len(droppedParts), 0))
+				for j, part := range updatedParts {
+					if !droppedParts[j] {
+						keptParts = append(keptParts, []byte(part.Raw))
 					}
 				}
+				if errSet := doc.SetRawBytes(contentPath, JoinRawJSONArray(keptParts)); errSet != nil {
+					return false
+				}
+				changed = true
 			}
 		}
 	}
@@ -127,7 +126,7 @@ func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVerte
 	}
 	if len(dropped) > 0 {
 		updatedItems := doc.Get("input").Array()
-		kept := make([][]byte, 0, len(updatedItems)-len(dropped))
+		kept := make([][]byte, 0, max(len(updatedItems)-len(dropped), 0))
 		for idx, item := range updatedItems {
 			if !dropped[idx] {
 				kept = append(kept, []byte(item.Raw))
@@ -136,6 +135,116 @@ func SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc *ojson.Doc, allowVerte
 		return doc.SetRawBytes("input", JoinRawJSONArray(kept)) == nil
 	}
 	return true
+}
+
+func sanitizeGeminiInteractionsItemDoc(doc *ojson.Doc, itemPath string, item ojson.Result, allowVertexBareTink, rejectProtobufField2 bool) (changed bool, drop bool) {
+	itemType := item.Get("type").String()
+	if itemType == "thought" {
+		sig := strings.TrimSpace(item.Get("signature").String())
+		if sig == "" {
+			sig = strings.TrimSpace(item.Get("thought_signature").String())
+		}
+		if sig == "" {
+			sig = strings.TrimSpace(item.Get("thoughtSignature").String())
+		}
+		normalizedSig, ok := signature.CompatibleSignatureForProviderBlock(
+			signature.SignatureProviderGemini,
+			sig,
+			signature.SignatureBlockKindGeminiModelPart,
+		)
+		if !allowVertexBareTink && ok && signature.IsGeminiVertexBareTinkSignature(normalizedSig) {
+			ok = false
+		}
+		if rejectProtobufField2 && ok && signature.IsGeminiProtobufField2Signature(normalizedSig) {
+			ok = false
+		}
+		if !ok || normalizedSig == "" || signature.IsGeminiThoughtSignatureBypass(signature.SignaturePayloadWithoutProviderPrefix(normalizedSig)) {
+			// Official Gemini Interactions API rejects thought steps without a
+			// valid Gemini signature (or with foreign/corrupt base64 signatures
+			// or "content" arrays).
+			return true, true
+		}
+		if normalizedSig != item.Get("signature").String() {
+			if errSet := doc.Set(itemPath+".signature", normalizedSig); errSet == nil {
+				changed = true
+			}
+		}
+		for _, unsupportedField := range []string{"id", "content", "text", "thought_signature", "thoughtSignature", "signature_type"} {
+			if item.Get(unsupportedField).Exists() {
+				if errDel := doc.Delete(itemPath + "." + unsupportedField); errDel == nil {
+					changed = true
+				}
+			}
+		}
+		return changed, false
+	}
+	if itemType == "function_call" {
+		if strings.TrimSpace(item.Get("id").String()) == "" {
+			if callID := item.Get("call_id").String(); strings.TrimSpace(callID) != "" {
+				if errSet := doc.Set(itemPath+".id", callID); errSet == nil {
+					changed = true
+				}
+			}
+		}
+		if item.Get("call_id").Exists() {
+			if errDel := doc.Delete(itemPath + ".call_id"); errDel == nil {
+				changed = true
+			}
+		}
+		return changed, false
+	}
+	if item.Get("id").Exists() {
+		if errDel := doc.Delete(itemPath + ".id"); errDel == nil {
+			changed = true
+		}
+	}
+	return changed, false
+}
+
+// SanitizeGeminiInteractionsToolSchemasDoc strips unresolvable local fragment
+// $ref pointers (and emptied combinator branches / empty $defs containers) from
+// Interactions tool parameter schemas in place while leaving valid schemas
+// (including valid local $ref/$defs) byte-for-byte untouched.
+func SanitizeGeminiInteractionsToolSchemasDoc(doc *ojson.Doc) bool {
+	if doc == nil || doc.Len() == 0 {
+		return false
+	}
+	tools := doc.Get("tools")
+	if !tools.IsArray() {
+		return false
+	}
+	changed := false
+	for idx, tool := range tools.Array() {
+		if !tool.IsObject() {
+			continue
+		}
+		for _, field := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+			if params := tool.Get(field); params.Exists() && params.IsObject() {
+				if util.StripDanglingJSONSchemaRefsDoc(doc, fmt.Sprintf("tools.%d.%s", idx, field)) {
+					changed = true
+				}
+			}
+		}
+		for _, declKey := range []string{"functionDeclarations", "function_declarations"} {
+			decls := tool.Get(declKey)
+			if !decls.IsArray() {
+				continue
+			}
+			for j, decl := range decls.Array() {
+				if !decl.IsObject() {
+					continue
+				}
+				for _, field := range []string{"parameters", "parametersJsonSchema", "parameters_json_schema"} {
+					if params := decl.Get(field); params.Exists() && params.IsObject() {
+						if util.StripDanglingJSONSchemaRefsDoc(doc, fmt.Sprintf("tools.%d.%s.%d.%s", idx, declKey, j, field)) {
+							changed = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return changed
 }
 
 // TranslateGeminiInteractionsRequestBody translates a request payload to FormatInteractions.
@@ -184,20 +293,32 @@ func geminiInteractionsSameByteSlice(a, b []byte) bool {
 
 // ApplyGeminiInteractionsThinking applies thinking/reasoning configuration to the interactions payload.
 func ApplyGeminiInteractionsThinking(body []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
+	return ApplyGeminiInteractionsThinkingContext(context.Background(), body, req, opts)
+}
+
+// ApplyGeminiInteractionsThinkingContext applies thinking/reasoning configuration
+// while tagging thinking logs with the request ID from ctx.
+func ApplyGeminiInteractionsThinkingContext(ctx context.Context, body []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
 	fromFormat := opts.SourceFormat.String()
 	if strings.TrimSpace(fromFormat) == "" {
 		fromFormat = sdktranslator.FormatInteractions.String()
 	}
-	return ApplyRequestThinking(body, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
+	return ApplyRequestThinkingContext(ctx, body, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
 }
 
 // ApplyGeminiInteractionsThinkingDoc applies thinking/reasoning configuration to doc in place.
 func ApplyGeminiInteractionsThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
+	return ApplyGeminiInteractionsThinkingDocContext(context.Background(), doc, req, opts)
+}
+
+// ApplyGeminiInteractionsThinkingDocContext applies thinking/reasoning configuration
+// onto doc in place while tagging thinking logs with the request ID from ctx.
+func ApplyGeminiInteractionsThinkingDocContext(ctx context.Context, doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) error {
 	fromFormat := opts.SourceFormat.String()
 	if strings.TrimSpace(fromFormat) == "" {
 		fromFormat = sdktranslator.FormatInteractions.String()
 	}
-	return ApplyRequestThinkingDoc(doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
+	return ApplyRequestThinkingDocContext(ctx, doc, req, opts, fromFormat, sdktranslator.FormatInteractions.String(), "gemini")
 }
 
 // ApplyGeminiInteractionsRevisionHeader sets the default Api-Revision header on outgoing HTTP requests.
@@ -273,4 +394,20 @@ func GeminiInteractionsSSEDone(frame []byte) bool {
 		}
 	}
 	return sawDoneEvent
+}
+
+// ScanInteractionsSSELines is a bufio.SplitFunc that retains a trailing '\n'
+// on newline-terminated lines so callers can distinguish complete blank-line
+// frame delimiters from unterminated trailing whitespace returned on EOF/error.
+func ScanInteractionsSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i+1], nil
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }

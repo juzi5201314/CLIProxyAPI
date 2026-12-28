@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/watcher/diff"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/credentials"
 )
 
 // ConfigSynthesizer generates Auth entries from configuration API keys.
@@ -56,22 +57,7 @@ func applyModelProbeSnapshot[T interface{ GetName() string }](ctx *SynthesisCont
 // the SDK representation carried on the auth record. Values are copied so the auth
 // snapshot never aliases a live config field.
 func authProxyConnectionPool(pool *config.ProxyConnectionPoolConfig) *coreauth.ProxyConnectionPoolOverride {
-	if pool == nil {
-		return nil
-	}
-	out := &coreauth.ProxyConnectionPoolOverride{IdleConnTimeout: pool.IdleConnTimeout}
-	if pool.Enabled != nil {
-		enabled := *pool.Enabled
-		out.Enabled = &enabled
-	}
-	if pool.MaxIdleConnsPerHost != nil {
-		maxIdle := *pool.MaxIdleConnsPerHost
-		out.MaxIdleConnsPerHost = &maxIdle
-	}
-	// A block without fields is still the opt-in: it asks for the pool defaults. It
-	// must therefore stay non-nil, or an operator writing `connection-pool: {}` (or
-	// inheriting an empty group block) would silently get no pooling at all.
-	return out
+	return credentials.ConnectionPoolOverride(pool)
 }
 
 // openAICompatConnectionPool resolves the pool override for one OpenAI-compatible
@@ -112,15 +98,13 @@ func effectiveAPIKeyRequestCompression(raw string) string {
 	return coreauth.RequestCompressionAuto
 }
 
-func addWeightToAttrs(weight *int, attrs map[string]string) {
-	if weight == nil {
-		return
-	}
-	normalized := *weight
-	if normalized <= 0 {
-		normalized = 0
-	}
-	attrs[coreauth.AttributeWeight] = strconv.Itoa(normalized)
+// ConfigCredential retains the exact source position even when an earlier
+// entry was filtered. KeyIndex is -1 unless a nested compatibility key was used.
+type ConfigCredential struct {
+	Auth     *coreauth.Auth
+	Family   string
+	Index    int
+	KeyIndex int
 }
 
 func addMaxConcurrencyToAttrs(limit *int, attrs map[string]string) {
@@ -145,9 +129,27 @@ func openAICompatConcurrencyKey(providerName, base, prefix string, occurrence in
 
 // Synthesize generates Auth entries from config API keys.
 func (s *ConfigSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth, error) {
-	out := make([]*coreauth.Auth, 0, 32)
+	rows, err := s.ConfigCredentials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*coreauth.Auth, len(rows))
+	for i := range rows {
+		out[i] = rows[i].Auth
+	}
+	return out, nil
+}
+
+// ConfigCredentials returns the generated auths and their configuration origins.
+func (s *ConfigSynthesizer) ConfigCredentials(ctx *SynthesisContext) ([]ConfigCredential, error) {
+	out := make([]ConfigCredential, 0, 32)
 	if ctx == nil || ctx.Config == nil {
 		return out, nil
+	}
+	if ctx.IDGenerator == nil {
+		local := *ctx
+		local.IDGenerator = NewStableIDGenerator()
+		ctx = &local
 	}
 	if errValidate := ctx.Config.ValidateCredentialWeights(); errValidate != nil {
 		return nil, fmt.Errorf("synthesize config API key auths: %w", errValidate)
@@ -177,20 +179,20 @@ func (s *ConfigSynthesizer) Synthesize(ctx *SynthesisContext) ([]*coreauth.Auth,
 }
 
 // synthesizeGeminiKeys creates Auth entries for Gemini API keys.
-func (s *ConfigSynthesizer) synthesizeGeminiKeys(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeGeminiKeys(ctx *SynthesisContext) []ConfigCredential {
 	return s.synthesizeGeminiKeyEntries(ctx, ctx.Config.GeminiKey, "gemini:apikey", "gemini", "gemini-apikey", constant.Gemini)
 }
 
 // synthesizeInteractionsKeys creates Auth entries for native Interactions API keys.
-func (s *ConfigSynthesizer) synthesizeInteractionsKeys(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeInteractionsKeys(ctx *SynthesisContext) []ConfigCredential {
 	return s.synthesizeGeminiKeyEntries(ctx, ctx.Config.InteractionsKey, "gemini-interactions:apikey", "interactions", "interactions-apikey", constant.GeminiInteractions)
 }
 
-func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, entries []config.GeminiKey, idKind, sourceName, label, provider string) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, entries []config.GeminiKey, idKind, sourceName, label, provider string) []ConfigCredential {
 	now := ctx.Now
 	idGen := ctx.IDGenerator
 
-	out := make([]*coreauth.Auth, 0, len(entries))
+	out := make([]ConfigCredential, 0, len(entries))
 	for i := range entries {
 		entry := entries[i]
 		key := strings.TrimSpace(entry.APIKey)
@@ -224,7 +226,8 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 		if entry.Priority != 0 {
 			attrs["priority"] = strconv.Itoa(entry.Priority)
 		}
-		addWeightToAttrs(entry.Weight, attrs)
+		credentials.ApplyAccountID(entry.AccountID, attrs)
+		credentials.ApplyWeight(entry.Weight, attrs)
 		addMaxConcurrencyToAttrs(entry.MaxConcurrency, attrs)
 		if base != "" {
 			attrs["base_url"] = base
@@ -238,6 +241,7 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 			attrs["service_tier"] = serviceTier
 		}
 		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(entry.RequestCompression)
+		credentials.ApplyGeminiOptions(entry, attrs)
 		if hash := diff.ComputeGeminiModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
@@ -261,18 +265,18 @@ func (s *ConfigSynthesizer) synthesizeGeminiKeyEntries(ctx *SynthesisContext, en
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
-		out = append(out, a)
+		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}
 	return out
 }
 
 // synthesizeClaudeKeys creates Auth entries for Claude API keys.
-func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []ConfigCredential {
 	cfg := ctx.Config
 	now := ctx.Now
 	idGen := ctx.IDGenerator
 
-	out := make([]*coreauth.Auth, 0, len(cfg.ClaudeKey))
+	out := make([]ConfigCredential, 0, len(cfg.ClaudeKey))
 	for i := range cfg.ClaudeKey {
 		ck := cfg.ClaudeKey[i]
 		key := strings.TrimSpace(ck.APIKey)
@@ -306,7 +310,8 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 		if ck.Priority != 0 {
 			attrs["priority"] = strconv.Itoa(ck.Priority)
 		}
-		addWeightToAttrs(ck.Weight, attrs)
+		credentials.ApplyAccountID(ck.AccountID, attrs)
+		credentials.ApplyWeight(ck.Weight, attrs)
 		addMaxConcurrencyToAttrs(ck.MaxConcurrency, attrs)
 		if base != "" {
 			attrs["base_url"] = base
@@ -319,16 +324,11 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 		if serviceTier := config.NormalizeConfiguredServiceTier(ck.ServiceTier); serviceTier != "" {
 			attrs["service_tier"] = serviceTier
 		}
-		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(ck.RequestCompression)
-		if ck.RebuildMidSystemMessage {
-			attrs["rebuild_mid_system_message"] = "true"
+		// An explicit per-key mode wins; otherwise let the provider own gzip and its fallback.
+		if ck.RequestCompression != "" || !cfg.Claude.UpstreamRequestCompression {
+			attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(ck.RequestCompression)
 		}
-		if ck.NativeToolSearch {
-			attrs["native_tool_search"] = "true"
-		}
-		if profile := strings.ToLower(strings.TrimSpace(ck.FingerprintProfile)); profile != "" {
-			attrs["fingerprint_profile"] = profile
-		}
+		credentials.ApplyClaudeAttributes(ck, attrs)
 		if hash := diff.ComputeClaudeModelsHash(ck.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
@@ -352,31 +352,31 @@ func (s *ConfigSynthesizer) synthesizeClaudeKeys(ctx *SynthesisContext) []*corea
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
-		out = append(out, a)
+		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}
 	return out
 }
 
 // synthesizeCodexKeys creates Auth entries for Codex API keys.
-func (s *ConfigSynthesizer) synthesizeCodexKeys(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeCodexKeys(ctx *SynthesisContext) []ConfigCredential {
 	return s.synthesizeCodexStyleKeys(ctx, ctx.Config.CodexKey, "codex")
 }
 
 // synthesizeXAIKeys creates Auth entries for xAI API keys.
-func (s *ConfigSynthesizer) synthesizeXAIKeys(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeXAIKeys(ctx *SynthesisContext) []ConfigCredential {
 	return s.synthesizeCodexStyleKeys(ctx, ctx.Config.XAIKey, "xai")
 }
 
 // synthesizeMetaKeys creates Auth entries for Meta API keys.
-func (s *ConfigSynthesizer) synthesizeMetaKeys(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeMetaKeys(ctx *SynthesisContext) []ConfigCredential {
 	return s.synthesizeCodexStyleKeys(ctx, ctx.Config.MetaKey, "meta")
 }
 
-func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entries []config.CodexKey, provider string) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entries []config.CodexKey, provider string) []ConfigCredential {
 	now := ctx.Now
 	idGen := ctx.IDGenerator
 
-	out := make([]*coreauth.Auth, 0, len(entries))
+	out := make([]ConfigCredential, 0, len(entries))
 	for i := range entries {
 		entry := entries[i]
 		key := strings.TrimSpace(entry.APIKey)
@@ -410,7 +410,8 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		if entry.Priority != 0 {
 			attrs["priority"] = strconv.Itoa(entry.Priority)
 		}
-		addWeightToAttrs(entry.Weight, attrs)
+		credentials.ApplyAccountID(entry.AccountID, attrs)
+		credentials.ApplyWeight(entry.Weight, attrs)
 		addMaxConcurrencyToAttrs(entry.MaxConcurrency, attrs)
 		if baseURL != "" {
 			attrs["base_url"] = baseURL
@@ -424,23 +425,15 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 			attrs["service_tier"] = serviceTier
 		}
 		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(entry.RequestCompression)
-		if entry.Websockets {
-			attrs["websockets"] = "true"
-		}
+		credentials.ApplyCodexOptions(provider, entry, attrs)
 		if provider == "codex" && entry.WebsocketRelay {
 			attrs["websocket_relay"] = "true"
-		}
-		if provider == "codex" && entry.AlphaSearch {
-			attrs[coreauth.AttributeCodexAlphaSearch] = "true"
 		}
 		if provider == "codex" && entry.RotateSessionOnTurnLimit {
 			attrs[coreauth.AttributeCodexRotateSessionOnTurnLimit] = "true"
 			if entry.RotateSessionMaxTurns > 0 {
 				attrs[coreauth.AttributeCodexRotateSessionMaxTurns] = strconv.Itoa(entry.RotateSessionMaxTurns)
 			}
-		}
-		if provider == "codex" && entry.DisableCodexCloaking != nil {
-			attrs[coreauth.AttributeCodexDisableCloaking] = strconv.FormatBool(*entry.DisableCodexCloaking)
 		}
 		if hash := diff.ComputeCodexModelsHash(entry.Models); hash != "" {
 			attrs["models_hash"] = hash
@@ -464,18 +457,18 @@ func (s *ConfigSynthesizer) synthesizeCodexStyleKeys(ctx *SynthesisContext, entr
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
-		out = append(out, a)
+		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}
 	return out
 }
 
 // synthesizeOpenAICompat creates Auth entries for OpenAI-compatible providers.
-func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []ConfigCredential {
 	cfg := ctx.Config
 	now := ctx.Now
 	idGen := ctx.IDGenerator
 
-	out := make([]*coreauth.Auth, 0)
+	out := make([]ConfigCredential, 0)
 	compatOccurrences := make(map[string]int, len(cfg.OpenAICompatibility))
 	for i := range cfg.OpenAICompatibility {
 		compat := &cfg.OpenAICompatibility[i]
@@ -524,11 +517,16 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 			if compat.Priority != 0 {
 				attrs["priority"] = strconv.Itoa(compat.Priority)
 			}
+			accountID := strings.TrimSpace(entry.AccountID)
+			if accountID == "" {
+				accountID = strings.TrimSpace(compat.AccountID)
+			}
+			credentials.ApplyAccountID(accountID, attrs)
+			credentials.ApplyWeight(entry.Weight, attrs)
 			if serviceTier := config.NormalizeConfiguredServiceTier(compat.ServiceTier); serviceTier != "" {
 				attrs["service_tier"] = serviceTier
 			}
 			attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
-			addWeightToAttrs(entry.Weight, attrs)
 			addMaxConcurrencyToAttrs(entry.MaxConcurrency, attrs)
 			addProviderMaxConcurrencyToAttrs(compat.MaxConcurrency, providerConcurrencyKey, attrs)
 			if key != "" {
@@ -555,7 +553,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 			if len(a.Metadata) == 0 {
 				a.Metadata = nil
 			}
-			out = append(out, a)
+			out = append(out, ConfigCredential{Auth: a, Family: "openai-compatibility", Index: i, KeyIndex: j})
 			createdEntries++
 		}
 		// Fallback: create entry without API key if no APIKeyEntries
@@ -588,6 +586,7 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 			}
 			attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
 			addProviderMaxConcurrencyToAttrs(compat.MaxConcurrency, providerConcurrencyKey, attrs)
+			credentials.ApplyAccountID(compat.AccountID, attrs)
 			if hash := diff.ComputeOpenAICompatModelsHash(compat.Models); hash != "" {
 				attrs["models_hash"] = hash
 			}
@@ -608,19 +607,19 @@ func (s *ConfigSynthesizer) synthesizeOpenAICompat(ctx *SynthesisContext) []*cor
 			if len(a.Metadata) == 0 {
 				a.Metadata = nil
 			}
-			out = append(out, a)
+			out = append(out, ConfigCredential{Auth: a, Family: "openai-compatibility", Index: i, KeyIndex: -1})
 		}
 	}
 	return out
 }
 
 // synthesizeVertexCompat creates Auth entries for Vertex-compatible providers.
-func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*coreauth.Auth {
+func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []ConfigCredential {
 	cfg := ctx.Config
 	now := ctx.Now
 	idGen := ctx.IDGenerator
 
-	out := make([]*coreauth.Auth, 0, len(cfg.VertexCompatAPIKey))
+	out := make([]ConfigCredential, 0, len(cfg.VertexCompatAPIKey))
 	for i := range cfg.VertexCompatAPIKey {
 		compat := &cfg.VertexCompatAPIKey[i]
 		providerName := "vertex"
@@ -647,7 +646,8 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		if compat.Priority != 0 {
 			attrs["priority"] = strconv.Itoa(compat.Priority)
 		}
-		addWeightToAttrs(compat.Weight, attrs)
+		credentials.ApplyAccountID(compat.AccountID, attrs)
+		credentials.ApplyWeight(compat.Weight, attrs)
 		addMaxConcurrencyToAttrs(compat.MaxConcurrency, attrs)
 		if key != "" {
 			attrs["api_key"] = key
@@ -655,15 +655,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		if hash := diff.ComputeVertexCompatModelsHash(compat.Models); hash != "" {
 			attrs["models_hash"] = hash
 		}
-		if compat.OpenAPI != nil {
-			attrs["openapi"] = strconv.FormatBool(*compat.OpenAPI)
-		}
-		if loc := strings.TrimSpace(compat.OpenAPILocation); loc != "" {
-			attrs["openapi_location"] = loc
-		}
-		if compat.Interactions != nil && *compat.Interactions {
-			attrs["interactions"] = "true"
-		}
+		credentials.ApplyVertexAttributes(*compat, attrs)
 		addConfigHeadersToAttrs(compat.Headers, attrs)
 		metadata := map[string]any{}
 		if compat.DisableCooling != nil {
@@ -679,6 +671,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 			attrs["service_tier"] = serviceTier
 		}
 		attrs[coreauth.AttributeRequestCompression] = effectiveAPIKeyRequestCompression(compat.RequestCompression)
+		addRequestScopedErrorsToMetadata(compat.RequestScopedErrors, metadata)
 		a := &coreauth.Auth{
 			ID:         id,
 			Provider:   providerName,
@@ -698,7 +691,7 @@ func (s *ConfigSynthesizer) synthesizeVertexCompat(ctx *SynthesisContext) []*cor
 		if len(a.Metadata) == 0 {
 			a.Metadata = nil
 		}
-		out = append(out, a)
+		out = append(out, ConfigCredential{Auth: a, Family: a.Provider, Index: i, KeyIndex: -1})
 	}
 	return out
 }

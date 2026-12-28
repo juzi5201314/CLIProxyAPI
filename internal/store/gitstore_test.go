@@ -474,7 +474,7 @@ func TestGitTokenStoreRejectsPathsOutsideRepositoryBeforeMutation(t *testing.T) 
 	}
 }
 
-func TestGitTokenStorePersistConfigDropsUnrelatedStagedDeletions(t *testing.T) {
+func TestGitTokenStorePersistConfigDoesNotPublishUnrelatedStagedDeletions(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
@@ -541,7 +541,7 @@ func TestGitTokenStorePersistConfigDropsUnrelatedStagedDeletions(t *testing.T) {
 		t.Fatalf("PersistConfig with corrupt index: %v", err)
 	}
 	assertRemoteTreePath(t, remoteDir, "master", "auths/protected.json", true)
-	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", "version: two\n")
+	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", string(readSeedTestFile(t, configPath)))
 }
 
 func TestGitTokenStorePersistConfigRepairsIndexAfterUnstagedPull(t *testing.T) {
@@ -566,7 +566,7 @@ func TestGitTokenStorePersistConfigRepairsIndexAfterUnstagedPull(t *testing.T) {
 		t.Fatalf("PersistConfig after unstaged pull: %v", err)
 	}
 	assertRemoteBranchContents(t, remoteDir, "master", "remote branch advanced\n")
-	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", "source: local-config\n")
+	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", string(readSeedTestFile(t, configPath)))
 }
 
 func TestGitTokenStorePersistConfigPreservesRemoteOnlyAuthAfterDivergence(t *testing.T) {
@@ -607,7 +607,7 @@ func TestGitTokenStorePersistConfigPreservesRemoteOnlyAuthAfterDivergence(t *tes
 	}
 
 	assertRemoteTreePath(t, remoteDir, "master", "auths/remote-only.json", true)
-	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", "source: store-a\n")
+	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", string(readSeedTestFile(t, configPathA)))
 }
 
 func TestGitTokenStoreRejectsStaleForcePush(t *testing.T) {
@@ -655,7 +655,7 @@ func TestGitTokenStoreRejectsStaleForcePush(t *testing.T) {
 		t.Fatalf("PersistConfig A after lease rejection: %v", err)
 	}
 	assertRemoteTreePath(t, remoteDir, "master", "auths/concurrent.json", true)
-	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", "source: stale-a\n")
+	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", string(readSeedTestFile(t, configPathA)))
 }
 
 func TestGitTokenStoreSaveRetryAfterLeaseConflictCommitsMatchingContent(t *testing.T) {
@@ -847,7 +847,7 @@ func TestGitTokenStoreConcurrentInitializationDoesNotOverwriteCreatedBranch(t *t
 	assertLocalFileContents(t, filepath.Join(workspaceDir, "config", "config.yaml"), winnerFiles["config/config.yaml"])
 }
 
-func TestEnsureRepositoryRetryRestoresTrackedAuthOnUpToDatePull(t *testing.T) {
+func TestEnsureRepositoryRetryPreservesStagedAuthDeletion(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := setupGitRemoteRepository(t, root, "master",
 		testBranchSpec{name: "master", contents: "remote master branch\n"},
@@ -931,20 +931,15 @@ func TestEnsureRepositoryRetryRestoresTrackedAuthOnUpToDatePull(t *testing.T) {
 	if errEnsure := store.EnsureRepository(); errEnsure != nil {
 		t.Fatalf("EnsureRepository retry: %v", errEnsure)
 	}
-	assertLocalFileContents(t, authPath, `{"access_token":"remote","disabled":false,"type":"codex"}`)
-	auths, errList := store.List(context.Background())
-	if errList != nil {
-		t.Fatalf("List after retry: %v", errList)
+	if _, errStat := os.Stat(authPath); !errors.Is(errStat, os.ErrNotExist) {
+		t.Fatalf("synchronization discarded a local deletion: %v", errStat)
 	}
-	if len(auths) != 1 || auths[0].ID != "retry.json" {
-		t.Fatalf("List after retry = %#v, want retry.json", auths)
-	}
-
+	assertRemoteTreePath(t, remoteDir, "master", "auths/retry.json", true)
 	if errDelete := store.Delete(context.Background(), authPath); errDelete != nil {
 		t.Fatalf("explicit Delete after retry: %v", errDelete)
 	}
 	assertRemoteTreePath(t, remoteDir, "master", "auths/retry.json", false)
-	auths, errList = store.List(context.Background())
+	auths, errList := store.List(context.Background())
 	if errList != nil {
 		t.Fatalf("List after explicit Delete: %v", errList)
 	}
@@ -1059,7 +1054,7 @@ func TestEnsureRepositoryReconcilesRemoteConfigChangesAroundLocalAuth(t *testing
 	if errEnsure := storeA.EnsureRepository(); errEnsure != nil {
 		t.Fatalf("EnsureRepository A after remote config update: %v", errEnsure)
 	}
-	assertLocalFileContents(t, storeA.ConfigPath(), "source: remote-modified\n")
+	assertLocalFileContents(t, storeA.ConfigPath(), string(readSeedTestFile(t, storeB.ConfigPath())))
 	assertLocalFileContents(t, localAuthPath, localAuthContents)
 
 	if errRemove := os.Remove(storeB.ConfigPath()); errRemove != nil {
@@ -1122,7 +1117,7 @@ func TestEnsureRepositoryFailsClosedOnSamePathConflict(t *testing.T) {
 		t.Fatalf("EnsureRepository conflict error = %v, want fail-closed conflict", errEnsure)
 	}
 	assertLocalFileContents(t, storeA.ConfigPath(), "source: local\n")
-	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", "source: remote\n")
+	assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", string(readSeedTestFile(t, storeB.ConfigPath())))
 }
 
 func TestInstallRecoveredGitDirectoryRetainsBackupWhenRestoreFails(t *testing.T) {
@@ -1473,6 +1468,153 @@ func TestGitTokenStoreCorruptionRecoveryPreservesOnlyNonConflictingLocalChanges(
 	})
 }
 
+func TestGitTokenStoreFullPackfileCorruptionFailsClosedWithDirtyManagedFile(t *testing.T) {
+	setup := func(t *testing.T) (string, string, *GitTokenStore) {
+		t.Helper()
+		root := t.TempDir()
+		remoteDir := setupGitRemoteRepository(t, root, "master",
+			testBranchSpec{name: "master", contents: "remote master branch\n"},
+		)
+		workspaceDir := filepath.Join(root, "workspace")
+		store := NewGitTokenStore(remoteDir, "", "", "")
+		store.SetBaseDir(filepath.Join(workspaceDir, "auths"))
+		if errEnsure := store.EnsureRepository(); errEnsure != nil {
+			t.Fatalf("EnsureRepository: %v", errEnsure)
+		}
+		return remoteDir, workspaceDir, store
+	}
+
+	t.Run("config", func(t *testing.T) {
+		remoteDir, workspaceDir, store := setup(t)
+		configPath := store.ConfigPath()
+		if errWrite := os.WriteFile(configPath, []byte("source: remote\n"), 0o600); errWrite != nil {
+			t.Fatalf("write initial config: %v", errWrite)
+		}
+		if errPersist := store.PersistConfig(context.Background()); errPersist != nil {
+			t.Fatalf("PersistConfig initial config: %v", errPersist)
+		}
+
+		remoteContents := string(readSeedTestFile(t, configPath))
+		localContents := "source: local-dirty\n"
+		if errWrite := os.WriteFile(configPath, []byte(localContents), 0o600); errWrite != nil {
+			t.Fatalf("write dirty config: %v", errWrite)
+		}
+		corruptGitRepository(t, workspaceDir)
+
+		errPersist := store.PersistConfig(context.Background())
+		if errPersist == nil || !strings.Contains(errPersist.Error(), "inspect recovery baseline") {
+			t.Fatalf("PersistConfig error = %v, want fail-closed recovery baseline error", errPersist)
+		}
+		assertLocalFileContents(t, configPath, localContents)
+		assertRemoteFileContents(t, remoteDir, "master", "config/config.yaml", remoteContents)
+	})
+
+	t.Run("auth", func(t *testing.T) {
+		remoteDir, workspaceDir, store := setup(t)
+		authPath, errSave := store.Save(context.Background(), &cliproxyauth.Auth{
+			ID: "dirty.json", FileName: "dirty.json", Provider: "codex",
+			Metadata: map[string]any{"type": "codex", "access_token": "remote"},
+		})
+		if errSave != nil {
+			t.Fatalf("Save initial auth: %v", errSave)
+		}
+
+		localContents := `{"type":"codex","access_token":"local-dirty"}`
+		if errWrite := os.WriteFile(authPath, []byte(localContents), 0o600); errWrite != nil {
+			t.Fatalf("write dirty auth: %v", errWrite)
+		}
+		corruptGitRepository(t, workspaceDir)
+
+		_, errSave = store.Save(context.Background(), &cliproxyauth.Auth{
+			ID: "unrelated.json", FileName: "unrelated.json", Provider: "codex",
+			Metadata: map[string]any{"type": "codex", "access_token": "unrelated"},
+		})
+		if errSave == nil || !strings.Contains(errSave.Error(), "inspect recovery baseline") {
+			t.Fatalf("Save error = %v, want fail-closed recovery baseline error", errSave)
+		}
+		assertLocalFileContents(t, authPath, localContents)
+		assertRemoteFileContents(t, remoteDir, "master", "auths/dirty.json", `{"access_token":"remote","disabled":false,"type":"codex"}`)
+		assertRemoteTreePath(t, remoteDir, "master", "auths/unrelated.json", false)
+	})
+}
+
+func TestGitTokenStoreMissingPackfileRecoveryFailsClosedWithoutBaseline(t *testing.T) {
+	root := t.TempDir()
+	remoteDir := setupGitRemoteRepository(t, root, "master",
+		testBranchSpec{name: "master", contents: "remote master branch\n"},
+	)
+	store := NewGitTokenStore(remoteDir, "", "", "")
+	baseDir := filepath.Join(root, "workspace", "auths")
+	store.SetBaseDir(baseDir)
+	if errEnsure := store.EnsureRepository(); errEnsure != nil {
+		t.Fatalf("EnsureRepository: %v", errEnsure)
+	}
+	auth := &cliproxyauth.Auth{
+		ID:       "recover.json",
+		FileName: "recover.json",
+		Provider: "codex",
+		Metadata: map[string]any{"type": "codex", "access_token": "remote"},
+	}
+	authPath, errSave := store.Save(context.Background(), auth)
+	if errSave != nil {
+		t.Fatalf("Save: %v", errSave)
+	}
+
+	corruptGitRepository(t, filepath.Join(root, "workspace"))
+	if errRemove := os.Remove(authPath); errRemove != nil {
+		t.Fatalf("remove local auth before recovery: %v", errRemove)
+	}
+
+	errEnsure := store.EnsureRepository()
+	if errEnsure == nil || !strings.Contains(errEnsure.Error(), "inspect recovery baseline") {
+		t.Fatalf("EnsureRepository error = %v, want fail-closed recovery baseline error", errEnsure)
+	}
+	if _, errStat := os.Stat(authPath); !errors.Is(errStat, os.ErrNotExist) {
+		t.Fatalf("local deleted auth stat error = %v, want not exist", errStat)
+	}
+	assertRemoteTreePath(t, remoteDir, "master", "auths/recover.json", true)
+}
+
+func TestInspectRecoveryBaselineFailureClosesRepositoryHandle(t *testing.T) {
+	root := t.TempDir()
+	remoteDir := setupGitRemoteRepository(t, root, "master",
+		testBranchSpec{name: "master", contents: "remote master branch\n"},
+	)
+	repoDir := filepath.Join(root, "workspace")
+	store := NewGitTokenStore(remoteDir, "", "", "")
+	store.SetBaseDir(filepath.Join(repoDir, "auths"))
+	if errEnsure := store.EnsureRepository(); errEnsure != nil {
+		t.Fatalf("EnsureRepository: %v", errEnsure)
+	}
+
+	corruptGitRepository(t, repoDir)
+
+	repo, tree, dirty, errInspect := inspectRecoveryBaseline(repoDir)
+	if errInspect == nil {
+		t.Fatal("inspectRecoveryBaseline error = nil, want corruption error")
+	}
+	if repo != nil || tree != nil || dirty != nil {
+		t.Fatalf("inspectRecoveryBaseline returned non-nil values on error: repo=%v, tree=%v, dirty=%v", repo, tree, dirty)
+	}
+
+	gitDir := filepath.Join(repoDir, ".git")
+	renamedGitDir := filepath.Join(repoDir, ".git.renamed")
+	if errRename := os.Rename(gitDir, renamedGitDir); errRename != nil {
+		t.Fatalf("rename .git after inspectRecoveryBaseline failure: %v", errRename)
+	}
+	if errRenameBack := os.Rename(renamedGitDir, gitDir); errRenameBack != nil {
+		t.Fatalf("restore renamed .git: %v", errRenameBack)
+	}
+
+	if errRemove := os.RemoveAll(repoDir); errRemove != nil {
+		t.Fatalf("remove repoDir after handle release: %v", errRemove)
+	}
+	if errRetry := store.EnsureRepository(); errRetry != nil {
+		t.Fatalf("EnsureRepository retry after cleanup: %v", errRetry)
+	}
+	assertRemoteBranchContents(t, remoteDir, "master", "remote master branch\n")
+}
+
 func TestCommitAndPushLockedPushesBeforeRunningGC(t *testing.T) {
 	root := t.TempDir()
 	remoteDir := setupGitRemoteRepository(t, root, "master",
@@ -1624,6 +1766,11 @@ func removeHeadFileObject(t *testing.T, repoDir, path string) {
 	if errHead != nil {
 		t.Fatalf("read repository head: %v", errHead)
 	}
+	// The synthetic corruption marker stands in for a synchronized commit.
+	// Recovery must not discard a commit that is only user-owned.
+	if errRecord := recordGitSync(repo, head.Name(), head.Hash()); errRecord != nil {
+		t.Fatalf("record fixture baseline: %v", errRecord)
+	}
 	commit, errCommit := repo.CommitObject(head.Hash())
 	if errCommit != nil {
 		t.Fatalf("read repository commit: %v", errCommit)
@@ -1645,6 +1792,67 @@ func removeHeadFileObject(t *testing.T, repoDir, path string) {
 	}
 }
 
+func corruptGitRepository(t *testing.T, repoDir string) {
+	t.Helper()
+
+	repo, errOpen := git.PlainOpen(repoDir)
+	if errOpen != nil {
+		t.Fatalf("open repository before corruption: %v", errOpen)
+	}
+	repoClosed := false
+	defer func() {
+		if !repoClosed {
+			if errClose := repo.Close(); errClose != nil {
+				t.Errorf("close repository before corruption: %v", errClose)
+			}
+		}
+	}()
+	if errRepack := repo.RepackObjects(&git.RepackConfig{}); errRepack != nil {
+		t.Fatalf("repack repository objects: %v", errRepack)
+	}
+	errClose := repo.Close()
+	repoClosed = true
+	if errClose != nil {
+		t.Fatalf("close repacked repository: %v", errClose)
+	}
+	objectsDir := filepath.Join(repoDir, ".git", "objects")
+	objectEntries, errReadDir := os.ReadDir(objectsDir)
+	if errReadDir != nil {
+		t.Fatalf("read object directory: %v", errReadDir)
+	}
+	for _, entry := range objectEntries {
+		if entry.IsDir() && len(entry.Name()) == 2 {
+			if errRemove := os.RemoveAll(filepath.Join(objectsDir, entry.Name())); errRemove != nil {
+				t.Fatalf("remove loose object directory %s: %v", entry.Name(), errRemove)
+			}
+		}
+	}
+	packfiles, errGlob := filepath.Glob(filepath.Join(objectsDir, "pack", "*.pack"))
+	if errGlob != nil {
+		t.Fatalf("glob packfiles: %v", errGlob)
+	}
+	if len(packfiles) == 0 {
+		t.Fatal("no packfiles found to corrupt")
+	}
+	for _, packfile := range packfiles {
+		if errRemove := os.Remove(packfile); errRemove != nil {
+			t.Fatalf("remove packfile %s: %v", filepath.Base(packfile), errRemove)
+		}
+	}
+	corruptedRepo, errOpenCorrupted := git.PlainOpen(repoDir)
+	if errOpenCorrupted != nil {
+		t.Fatalf("open corrupted repository: %v", errOpenCorrupted)
+	}
+	defer func() {
+		if errCloseCorrupted := corruptedRepo.Close(); errCloseCorrupted != nil {
+			t.Errorf("close corrupted repository: %v", errCloseCorrupted)
+		}
+	}()
+	if errVerify := verifyRepositoryHead(corruptedRepo); !isRepositoryCorruptionError(errVerify) {
+		t.Fatalf("verifyRepositoryHead error = %v, want repository corruption", errVerify)
+	}
+}
+
 func setupGitRemoteRepository(t *testing.T, root, defaultBranch string, branches ...testBranchSpec) string {
 	t.Helper()
 
@@ -1652,6 +1860,18 @@ func setupGitRemoteRepository(t *testing.T, root, defaultBranch string, branches
 	remoteRepo, errInit := git.PlainInit(remoteDir, true)
 	if errInit != nil {
 		t.Fatalf("init bare remote: %v", errInit)
+	}
+	remoteConfig, errRemoteConfig := remoteRepo.Config()
+	if errRemoteConfig != nil {
+		t.Fatalf("get bare remote config: %v", errRemoteConfig)
+	}
+	// Native pushes into this remote run receive-pack, which may start detached
+	// auto-maintenance that repacks objects while go-git reads them. Git strips
+	// -c and GIT_CONFIG_* for local transports, so disable it in the remote.
+	remoteConfig.Raw.Section("receive").SetOption("autogc", "false")
+	remoteConfig.Raw.Section("maintenance").SetOption("auto", "false")
+	if errSetRemoteConfig := remoteRepo.SetConfig(remoteConfig); errSetRemoteConfig != nil {
+		t.Fatalf("disable bare remote auto maintenance: %v", errSetRemoteConfig)
 	}
 	if errClose := remoteRepo.Close(); errClose != nil {
 		t.Fatalf("close initialized bare remote: %v", errClose)

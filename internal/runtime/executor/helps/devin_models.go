@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -56,6 +57,17 @@ var specialDevinAliases = map[string]string{
 	"gpt-4-1":          "MODEL_CHAT_GPT_4_1_2025_04_14",
 }
 
+var (
+	devinGPT52Model = &registry.ModelInfo{
+		ID:       "MODEL_GPT_5_2",
+		Thinking: &registry.ThinkingSupport{Levels: []string{"none", "low", "medium", "high", "xhigh"}},
+	}
+	devinGeminiFlashModel = &registry.ModelInfo{
+		ID:       "MODEL_GOOGLE_GEMINI_3_0_FLASH",
+		Thinking: &registry.ThinkingSupport{Levels: []string{"minimal", "low", "medium", "high"}},
+	}
+)
+
 // HasDevinEffortSuffix reports whether the model name already ends with a known Devin effort suffix.
 func HasDevinEffortSuffix(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
@@ -67,32 +79,19 @@ func HasDevinEffortSuffix(model string) bool {
 	return false
 }
 
-// NormalizeThinkingLevel converts numeric budgets or loose effort strings to canonical Devin efforts.
-func NormalizeThinkingLevel(level string, budgetTokens int) string {
-	normalized := strings.ToLower(strings.TrimSpace(level))
-	switch normalized {
-	case "minimal", "low", "medium", "high", "xhigh", "max", "fast":
-		return normalized
+// normalizeDevinThinkingLevel resolves aliases in a lowercased, trimmed effort.
+func normalizeDevinThinkingLevel(level string) string {
+	switch level {
+	case "fast":
+		return level
 	case "none", "off", "disabled":
 		return "none"
 	case "auto", "adaptive":
-		return "high"
+		return string(thinking.LevelAuto)
+	default:
+		effort, _ := thinking.ParseLevelSuffix(level)
+		return string(effort)
 	}
-
-	if budgetTokens > 0 {
-		switch {
-		case budgetTokens <= 4096:
-			return "low"
-		case budgetTokens <= 16384:
-			return "medium"
-		case budgetTokens <= 32768:
-			return "high"
-		default:
-			return "max"
-		}
-	}
-
-	return ""
 }
 
 // ResolveDevinChatModelUID resolves a model identifier into a valid upstream Devin chat_model_uid.
@@ -100,6 +99,12 @@ func NormalizeThinkingLevel(level string, budgetTokens int) string {
 // requested efforts to supported levels, applies sensible default efforts for thinking models,
 // and ensures bare non-thinking models remain bare.
 func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetTokens int) string {
+	return ResolveDevinChatModelUIDContext(context.Background(), rawModel, thinkingLevel, budgetTokens)
+}
+
+// ResolveDevinChatModelUIDContext resolves a model identifier into a valid
+// upstream Devin chat_model_uid while tagging thinking clamp logs with ctx.
+func ResolveDevinChatModelUIDContext(ctx context.Context, rawModel string, thinkingLevel string, budgetTokens int) string {
 	model := strings.TrimSpace(rawModel)
 	if model == "" {
 		return "swe-2-high"
@@ -120,17 +125,28 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 	parsedSuffix := thinking.ParseSuffix(cleanModel)
 	baseModel := strings.TrimSpace(parsedSuffix.ModelName)
 	if parsedSuffix.HasSuffix {
-		thinkingLevel = parsedSuffix.RawSuffix
+		thinkingLevel = strings.TrimSpace(parsedSuffix.RawSuffix)
+		if mode, ok := thinking.ParseSpecialSuffix(thinkingLevel); ok {
+			thinkingLevel = mode.String()
+		} else if budget, ok := thinking.ParseNumericSuffix(thinkingLevel); ok {
+			budgetTokens = budget
+			if budget == 0 {
+				thinkingLevel = "none"
+			}
+		}
 	} else if colonIdx := strings.LastIndex(cleanModel, ":"); colonIdx != -1 {
 		baseModel = strings.TrimSpace(cleanModel[:colonIdx])
 		thinkingLevel = strings.TrimSpace(cleanModel[colonIdx+1:])
 	}
 
 	// 4. Normalize requested effort. Compound "<level>-fast" requests select upstream
-	// fast-mode variants (see step 10); NormalizeThinkingLevel cannot represent them,
+	// fast-mode variants (see step 10); normalization cannot represent them,
 	// so keep the raw level alongside the normalized effort.
 	rawLevel := strings.ToLower(strings.TrimSpace(thinkingLevel))
-	effort := NormalizeThinkingLevel(thinkingLevel, budgetTokens)
+	effort := normalizeDevinThinkingLevel(rawLevel)
+	if effort == "" && budgetTokens > 0 {
+		effort, _ = thinking.ConvertBudgetToLevel(budgetTokens)
+	}
 	lowerBase := strings.ToLower(baseModel)
 	canonicalBase := strings.ReplaceAll(lowerBase, ".", "-")
 
@@ -148,27 +164,28 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 		canonicalBase = "gemini-3-8-flash"
 	}
 
+	// 6. Resolve automatic effort against the catalog before choosing a wire UID.
+	modelInfo := registry.LookupDevinModel(canonicalBase)
+	if modelInfo == nil && canonicalBase != lowerBase {
+		modelInfo = registry.LookupDevinModel(lowerBase)
+	}
+	if effort == string(thinking.LevelAuto) {
+		effort = string(thinking.ClampLevelContext(ctx, thinking.LevelMedium, modelInfo, "devin"))
+	}
+
 	normalizedUnder := strings.ReplaceAll(canonicalBase, "-", "_")
 	switch normalizedUnder {
 	case "model_gpt_5_2":
-		gptLevels := []string{"none", "low", "medium", "high", "xhigh"}
-		eff := clampEffort(effort, gptLevels, "low")
+		eff := clampEffort(ctx, effort, devinGPT52Model, "low")
 		return "MODEL_GPT_5_2_" + strings.ToUpper(eff)
 	case "model_google_gemini_3_0_flash":
-		gemLevels := []string{"minimal", "low", "medium", "high"}
-		eff := clampEffort(effort, gemLevels, "high")
+		eff := clampEffort(ctx, effort, devinGeminiFlashModel, "high")
 		return "MODEL_GOOGLE_GEMINI_3_0_FLASH_" + strings.ToUpper(eff)
 	case "model_claude_4_5_opus":
 		if effort != "" && effort != "none" {
 			return "MODEL_CLAUDE_4_5_OPUS_THINKING"
 		}
 		return "MODEL_CLAUDE_4_5_OPUS"
-	}
-
-	// 6. Look up dynamic model metadata from the Devin catalog (devin_models.json)
-	modelInfo := registry.LookupDevinModel(canonicalBase)
-	if modelInfo == nil && canonicalBase != lowerBase {
-		modelInfo = registry.LookupDevinModel(lowerBase)
 	}
 
 	var allowedLevels []string
@@ -179,7 +196,7 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 	// 7. Special base models that default to bare name unless specific variant requested
 	switch canonicalBase {
 	case "swe-1-7":
-		if effort == "medium" {
+		if thinking.ClampLevelContext(ctx, thinking.ThinkingLevel(effort), modelInfo, "devin") == thinking.LevelMedium {
 			return "swe-1-7-medium"
 		}
 		return "swe-1-7"
@@ -233,7 +250,7 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 			return canonicalBase
 		}
 		defaultEffort := selectDefaultDevinEffort(stem, allowedLevels)
-		clamped := clampEffort(effort, allowedLevels, defaultEffort)
+		clamped := clampEffort(ctx, effort, modelInfo, defaultEffort)
 		return stem + "-" + clamped + "-lightning"
 	}
 
@@ -244,15 +261,17 @@ func ResolveDevinChatModelUID(rawModel string, thinkingLevel string, budgetToken
 
 	// 10. Fast-mode variants: a strict "<level>-fast" request keeps its level
 	// clamped to the catalog, never to the plain default.
-	if base, isFast := strings.CutSuffix(rawLevel, "-fast"); isFast && devinLevelIndex(base) != -1 {
-		defaultEffort := selectDefaultDevinEffort(canonicalBase, allowedLevels)
-		clamped := clampEffort(base, allowedLevels, defaultEffort)
-		return canonicalBase + "-" + clamped + "-fast"
+	if base, isFast := strings.CutSuffix(rawLevel, "-fast"); isFast {
+		if level, ok := thinking.ParseLevelSuffix(strings.TrimSpace(base)); ok {
+			defaultEffort := selectDefaultDevinEffort(canonicalBase, allowedLevels)
+			clamped := clampEffort(ctx, string(level), modelInfo, defaultEffort)
+			return canonicalBase + "-" + clamped + "-fast"
+		}
 	}
 
 	// 11. Model has thinking levels: determine default effort and clamp
 	defaultEffort := selectDefaultDevinEffort(canonicalBase, allowedLevels)
-	clamped := clampEffort(effort, allowedLevels, defaultEffort)
+	clamped := clampEffort(ctx, effort, modelInfo, defaultEffort)
 	if effort == "fast" {
 		return canonicalBase + "-" + clamped + "-fast"
 	}
@@ -304,59 +323,15 @@ func selectDefaultDevinEffort(baseModel string, levels []string) string {
 	return levels[0]
 }
 
-var devinStandardLevelOrder = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
-
-func devinLevelIndex(level string) int {
-	lower := strings.ToLower(strings.TrimSpace(level))
-	for i, l := range devinStandardLevelOrder {
-		if l == lower {
-			return i
-		}
-	}
-	return -1
-}
-
-func clampEffort(requested string, allowed []string, defaultEffort string) string {
+func clampEffort(ctx context.Context, requested string, modelInfo *registry.ModelInfo, defaultEffort string) string {
 	if requested == "" {
 		return defaultEffort
 	}
-	reqLower := strings.ToLower(strings.TrimSpace(requested))
-	for _, a := range allowed {
-		if reqLower == strings.ToLower(strings.TrimSpace(a)) {
-			return a
+	clamped := thinking.ClampLevelContext(ctx, thinking.ThinkingLevel(strings.TrimSpace(requested)), modelInfo, "devin")
+	for _, allowed := range modelInfo.Thinking.Levels {
+		if strings.EqualFold(string(clamped), strings.TrimSpace(allowed)) {
+			return allowed
 		}
 	}
-	if reqLower == "none" {
-		return defaultEffort
-	}
-
-	reqIdx := devinLevelIndex(reqLower)
-	if reqIdx == -1 {
-		return defaultEffort
-	}
-
-	bestMatch := defaultEffort
-	bestDist := 999
-	bestIdx := -1
-	for _, a := range allowed {
-		aIdx := devinLevelIndex(a)
-		if aIdx == -1 {
-			continue
-		}
-		dist := reqIdx - aIdx
-		if dist < 0 {
-			dist = -dist
-		}
-		if dist < bestDist {
-			bestDist = dist
-			bestMatch = a
-			bestIdx = aIdx
-		} else if dist == bestDist && aIdx > bestIdx {
-			// On tie, prefer the higher effort (e.g. medium -> high for glm-5-3; xhigh -> max for swe-2)
-			bestMatch = a
-			bestIdx = aIdx
-		}
-	}
-
-	return bestMatch
+	return defaultEffort
 }

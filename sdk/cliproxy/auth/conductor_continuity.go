@@ -194,6 +194,8 @@ func (s *continuitySession) setLastStreamContext(providers []string, model strin
 	s.streamProviderMu.Lock()
 	s.lastStreamProviders = append([]string(nil), providers...)
 	s.lastStreamModel = model
+	// The pre-output quota gate needs routing metadata, not the replay body.
+	opts.OriginalRequest = nil
 	s.lastStreamOpts = opts
 	s.streamProviderMu.Unlock()
 }
@@ -411,7 +413,7 @@ func (m *Manager) isCodexAttemptFailure(err error, attempted map[string]struct{}
 }
 
 func isPreAdmissionContinuityError(err error) bool {
-	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) {
+	if err == nil || IsTerminalAuthError(err) || isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) || IsExplicitSchedulerRejection(err) {
 		return false
 	}
 	if isSchedulerRejectError(err) {
@@ -435,7 +437,7 @@ func isPositiveQuotaRejectionError(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) ||
+	if isRequestInvalidError(err) || isRequestStopError(err) || isRequestTerminatedError(err) || isCredentialTerminatedError(err) ||
 		isStreamTruncatedError(err) || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) ||
 		IsTerminalAuthError(err) {
 		return false
@@ -737,13 +739,13 @@ func (m *Manager) buildCodexContinuityCandidates(
 				continue
 			}
 		}
-		if !eligibility.allows(candidate) {
+		if !eligibility.allows(candidate, model) {
 			continue
 		}
 		if weightedSelection && authWeight(candidate) <= 0 {
 			continue
 		}
-		if applyRetryRoundExclusions && retryRound > 0 && effectiveRequestRetryLimit(candidate, defaultRequestRetry) < retryRound {
+		if applyRetryRoundExclusions && !RequestRetryRoundAllowed(candidate, retryRound, defaultRequestRetry) {
 			continue
 		}
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
@@ -763,7 +765,7 @@ func (m *Manager) buildCodexContinuityCandidates(
 			Priority:   authPriority(candidate),
 			Status:     string(candidate.Status),
 			InCooldown: blocked && reason == blockReasonCooldown,
-			Attributes: schedulerSafeAttributes(candidate.Attributes),
+			Attributes: SchedulerSafeAttributes(candidate.Attributes),
 		}
 		if item.InCooldown {
 			item.CooldownReason = continuityCooldownReason(candidate, checkModel)
@@ -872,7 +874,7 @@ func (m *Manager) evaluatePreOutputStreamQuotaGate(
 		}
 	}
 	if unpin {
-		clonedMeta := cloneMetadataMap(opts.Metadata)
+		clonedMeta := CloneMetadata(opts.Metadata)
 		delete(clonedMeta, cliproxyexecutor.PinnedAuthMetadataKey)
 		opts.Metadata = clonedMeta
 		if strings.TrimSpace(failedAuthID) != "" {
@@ -970,7 +972,7 @@ func isQuotaCooldownBlock(auth *Auth, checkModel string, now time.Time) bool {
 		if checkModel != "" && len(auth.ModelStates) > 0 {
 			modelKey := canonicalModelLookupKey(checkModel)
 			for stateModel, state := range auth.ModelStates {
-				if state == nil || canonicalModelLookupKey(stateModel) != modelKey {
+				if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
 					continue
 				}
 				if state.nonQuotaCooldownUntil.After(now) {
@@ -1001,7 +1003,7 @@ func isQuotaCooldownBlock(auth *Auth, checkModel string, now time.Time) bool {
 		matched := false
 		hasQuota := false
 		for stateModel, state := range auth.ModelStates {
-			if state == nil || canonicalModelLookupKey(stateModel) != modelKey {
+			if state == nil || modelStateLookupKey(auth, stateModel) != modelKey {
 				continue
 			}
 			matched = true

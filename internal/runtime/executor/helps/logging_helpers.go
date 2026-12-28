@@ -5,10 +5,12 @@ import (
 	"context"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/ojson"
@@ -33,18 +35,21 @@ const (
 
 // UpstreamRequestLog captures the outbound upstream request details for logging.
 type UpstreamRequestLog struct {
-	URL       string
-	Method    string
-	Headers   http.Header
-	Body      []byte
-	Provider  string
-	AuthID    string
-	AuthLabel string
-	AuthType  string
-	AuthValue string
+	URL        string
+	Method     string
+	Headers    http.Header
+	Body       []byte
+	BodyWriter io.WriterTo
+	BodyLen    int
+	Provider   string
+	AuthID     string
+	AuthLabel  string
+	AuthType   string
+	AuthValue  string
 }
 
 type upstreamAttempt struct {
+	mu                   sync.Mutex
 	index                int
 	request              string
 	response             *strings.Builder
@@ -93,34 +98,55 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	builder := newAPIRequestLogBuilder(index, info, time.Now())
 
 	requestText := ""
+	writeBodyToBuilder := func(b *strings.Builder) {
+		switch {
+		case len(info.Body) > 0:
+			b.Write(info.Body)
+		case info.BodyWriter != nil && info.BodyLen != 0:
+			n, errStream := info.BodyWriter.WriteTo(b)
+			if errStream != nil {
+				log.WithError(errStream).Warn("failed to stream api request body to log builder")
+			}
+			if n == 0 {
+				b.WriteString("<empty>")
+			}
+		default:
+			b.WriteString("<empty>")
+		}
+	}
+
 	if source, ok := apiRequestSource(ginCtx); ok {
 		if errWrite := source.AppendBytes([]byte(builder.String())); errWrite == nil {
-			if len(info.Body) > 0 {
+			switch {
+			case len(info.Body) > 0:
 				if errBody := source.AppendBytes(info.Body); errBody != nil {
 					log.WithError(errBody).Warn("failed to append api request body log part")
 				}
-			} else if errEmpty := source.AppendBytes([]byte("<empty>")); errEmpty != nil {
-				log.WithError(errEmpty).Warn("failed to append empty api request log part")
+			case info.BodyWriter != nil && info.BodyLen != 0:
+				n, errBody := source.AppendWriterTo(info.BodyWriter)
+				if errBody != nil {
+					log.WithError(errBody).Warn("failed to stream api request body log part")
+				} else if n == 0 {
+					if errEmpty := source.AppendBytes([]byte("<empty>")); errEmpty != nil {
+						log.WithError(errEmpty).Warn("failed to append empty api request log part")
+					}
+				}
+			default:
+				if errEmpty := source.AppendBytes([]byte("<empty>")); errEmpty != nil {
+					log.WithError(errEmpty).Warn("failed to append empty api request log part")
+				}
 			}
 			if errEnd := source.AppendBytes([]byte("\n\n")); errEnd != nil {
 				log.WithError(errEnd).Warn("failed to append api request log terminator")
 			}
 		} else {
 			log.WithError(errWrite).Warn("failed to append api request log part")
-			if len(info.Body) > 0 {
-				builder.WriteString(string(info.Body))
-			} else {
-				builder.WriteString("<empty>")
-			}
+			writeBodyToBuilder(builder)
 			builder.WriteString("\n\n")
 			requestText = builder.String()
 		}
 	} else {
-		if len(info.Body) > 0 {
-			builder.WriteString(string(info.Body))
-		} else {
-			builder.WriteString("<empty>")
-		}
+		writeBodyToBuilder(builder)
 		builder.WriteString("\n\n")
 		requestText = builder.String()
 	}
@@ -133,34 +159,116 @@ func RecordAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequ
 	}
 	attempts = append(attempts, attempt)
 	ginCtx.Set(apiAttemptsKey, attempts)
+	if mem := memoryResponseCaptureFrom(ginCtx); mem != nil {
+		mem.setAttempts(attempts)
+	}
 	if requestText != "" {
 		updateAggregatedRequest(ginCtx, attempts)
 	}
 }
 
-func buildDeferredAPIRequestCallback(capturedInfo UpstreamRequestLog, index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
+type deferredAPIRequestLog struct {
+	index         int
+	capturedAt    time.Time
+	reqInfo       UpstreamRequestLog
+	bodyEmpty     bool
+	bodyTruncated bool
+}
+
+func newDeferredAPIRequestLog(capturedInfo UpstreamRequestLog, index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) *deferredAPIRequestLog {
 	reqInfo := capturedInfo
 	reqInfo.Body = capturedBody
-	return func() []byte {
-		builder := newAPIRequestLogBuilder(index, reqInfo, capturedAt)
-		if bodyEmpty {
-			builder.WriteString("<empty>")
-		} else {
-			builder.Write(reqInfo.Body)
-			if bodyTruncated {
-				builder.WriteString(fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(reqInfo.Body)))
+	reqInfo.BodyWriter = nil
+	reqInfo.BodyLen = 0
+	return &deferredAPIRequestLog{
+		index:         index,
+		capturedAt:    capturedAt,
+		reqInfo:       reqInfo,
+		bodyEmpty:     bodyEmpty,
+		bodyTruncated: bodyTruncated,
+	}
+}
+
+func (d *deferredAPIRequestLog) WriteTo(w io.Writer) (int64, error) {
+	if d == nil || w == nil {
+		return 0, nil
+	}
+	var headerBuf bytes.Buffer
+	writeAPIRequestLogHeader(&headerBuf, d.index, d.reqInfo, d.capturedAt)
+	var total int64
+	nHeader, errHeader := w.Write(headerBuf.Bytes())
+	total += int64(nHeader)
+	if errHeader != nil {
+		return total, errHeader
+	}
+	if d.bodyEmpty {
+		nEmpty, errEmpty := io.WriteString(w, "<empty>")
+		total += int64(nEmpty)
+		if errEmpty != nil {
+			return total, errEmpty
+		}
+	} else {
+		if len(d.reqInfo.Body) > 0 {
+			nBody, errBody := w.Write(d.reqInfo.Body)
+			total += int64(nBody)
+			if errBody != nil {
+				return total, errBody
 			}
 		}
-		builder.WriteString("\n\n")
-		return []byte(builder.String())
+		if d.bodyTruncated {
+			nTrunc, errTrunc := io.WriteString(w, fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(d.reqInfo.Body)))
+			total += int64(nTrunc)
+			if errTrunc != nil {
+				return total, errTrunc
+			}
+		}
 	}
+	nEnd, errEnd := io.WriteString(w, "\n\n")
+	total += int64(nEnd)
+	return total, errEnd
+}
+
+func (d *deferredAPIRequestLog) Render() []byte {
+	if d == nil {
+		return nil
+	}
+	var headerBuf bytes.Buffer
+	writeAPIRequestLogHeader(&headerBuf, d.index, d.reqInfo, d.capturedAt)
+	bodyLen := len("<empty>")
+	var truncMarker string
+	if !d.bodyEmpty {
+		bodyLen = len(d.reqInfo.Body)
+		if d.bodyTruncated {
+			truncMarker = fmt.Sprintf("\n[API REQUEST BODY TRUNCATED: captured first %d bytes]", len(d.reqInfo.Body))
+		}
+	}
+	out := make([]byte, 0, headerBuf.Len()+bodyLen+len(truncMarker)+2)
+	out = append(out, headerBuf.Bytes()...)
+	if d.bodyEmpty {
+		out = append(out, "<empty>"...)
+	} else {
+		out = append(out, d.reqInfo.Body...)
+		if truncMarker != "" {
+			out = append(out, truncMarker...)
+		}
+	}
+	out = append(out, '\n', '\n')
+	return out
+}
+
+func buildDeferredAPIRequestCallback(capturedInfo UpstreamRequestLog, index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
+	return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated).Render
 }
 
 func deferAPIRequestToCapture(capture *logging.DeferredAPICapture, info UpstreamRequestLog) (logging.DeferredAPIRequest, int, bool) {
 	capturedInfo := info
-	return capture.RecordRequest(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
-		return buildDeferredAPIRequestCallback(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
-	})
+	buildRenderer := func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequestRenderer {
+		return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+	}
+	if len(info.Body) == 0 && info.BodyWriter != nil {
+		return capture.RecordRequestRendererFromWriterTo(info.BodyLen, info.BodyWriter, buildRenderer)
+	}
+	return capture.RecordRequestRenderer(info.Body, buildRenderer)
 }
 
 func deferOrReplacePendingAPIRequest(ctx context.Context, cfg *config.Config, info UpstreamRequestLog) {
@@ -169,8 +277,8 @@ func deferOrReplacePendingAPIRequest(ctx context.Context, cfg *config.Config, in
 	}
 	capturedInfo := info
 	if capture := logging.DeferredAPICaptureFromContext(ctx); capture != nil {
-		capture.RecordOrReplacePendingRequest(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
-			return buildDeferredAPIRequestCallback(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+		capture.RecordOrReplacePendingRequestRenderer(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequestRenderer {
+			return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
 		})
 		return
 	}
@@ -179,8 +287,8 @@ func deferOrReplacePendingAPIRequest(ctx context.Context, cfg *config.Config, in
 		return
 	}
 	capture := deferredResponseCaptureFrom(ginCtx)
-	fn, bytesUsed, replaced, ok := capture.RecordOrReplacePendingRequest(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequest {
-		return buildDeferredAPIRequestCallback(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+	fn, bytesUsed, replaced, ok := capture.RecordOrReplacePendingRequestRenderer(info.Body, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) logging.DeferredAPIRequestRenderer {
+		return newDeferredAPIRequestLog(capturedInfo, index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
 	})
 	if !ok {
 		return
@@ -269,23 +377,27 @@ func appendDeferredResponseChunk(ctx context.Context, cfg *config.Config, chunk 
 
 func newAPIRequestLogBuilder(index int, info UpstreamRequestLog, timestamp time.Time) *strings.Builder {
 	builder := &strings.Builder{}
-	builder.WriteString(fmt.Sprintf("=== API REQUEST %d ===\n", index))
-	builder.WriteString(fmt.Sprintf("Timestamp: %s\n", timestamp.Format(time.RFC3339Nano)))
+	writeAPIRequestLogHeader(builder, index, info, timestamp)
+	return builder
+}
+
+func writeAPIRequestLogHeader(w io.StringWriter, index int, info UpstreamRequestLog, timestamp time.Time) {
+	_, _ = w.WriteString(fmt.Sprintf("=== API REQUEST %d ===\n", index))
+	_, _ = w.WriteString(fmt.Sprintf("Timestamp: %s\n", timestamp.Format(time.RFC3339Nano)))
 	if info.URL != "" {
-		builder.WriteString(fmt.Sprintf("Upstream URL: %s\n", info.URL))
+		_, _ = w.WriteString(fmt.Sprintf("Upstream URL: %s\n", info.URL))
 	} else {
-		builder.WriteString("Upstream URL: <unknown>\n")
+		_, _ = w.WriteString("Upstream URL: <unknown>\n")
 	}
 	if info.Method != "" {
-		builder.WriteString(fmt.Sprintf("HTTP Method: %s\n", info.Method))
+		_, _ = w.WriteString(fmt.Sprintf("HTTP Method: %s\n", info.Method))
 	}
 	if auth := formatAuthInfo(info); auth != "" {
-		builder.WriteString(fmt.Sprintf("Auth: %s\n", auth))
+		_, _ = w.WriteString(fmt.Sprintf("Auth: %s\n", auth))
 	}
-	builder.WriteString("\nHeaders:\n")
-	writeHeaders(builder, info.Headers)
-	builder.WriteString("\nBody:\n")
-	return builder
+	_, _ = w.WriteString("\nHeaders:\n")
+	writeHeadersTo(w, info.Headers)
+	_, _ = w.WriteString("\nBody:\n")
 }
 
 // RecordAPIResponseMetadata captures upstream response status/header information for the latest attempt.
@@ -298,6 +410,11 @@ func RecordAPIResponseMetadata(ctx context.Context, cfg *config.Config, status i
 	ginCtx := ginContextFrom(ctx)
 	if ginCtx == nil {
 		return
+	}
+	mem := memoryResponseCaptureFrom(ginCtx)
+	if mem != nil {
+		mem.mu.Lock()
+		defer mem.mu.Unlock()
 	}
 	attempts, attempt := ensureAttempt(ginCtx)
 	ensureResponseIntro(ginCtx, attempt)
@@ -313,6 +430,9 @@ func RecordAPIResponseMetadata(ctx context.Context, cfg *config.Config, status i
 		writeAttemptResponse(ginCtx, attempt, []byte(builder.String()))
 		attempt.headersWritten = true
 		writeAttemptResponse(ginCtx, attempt, []byte("\n"))
+	}
+	if mem != nil && !mem.closed {
+		mem.attempts = append(mem.attempts[:0], attempts...)
 	}
 
 	updateAggregatedResponseIfMemoryBacked(ginCtx, attempts)
@@ -341,6 +461,205 @@ func RecordAPIResponseError(ctx context.Context, cfg *config.Config, err error) 
 	ginCtx.Set(logging.APIResponseCapturedContextKey, true)
 }
 
+// apiResponseMemoryCapture synchronizes in-memory upstream response attempts for
+// a single HTTP request so asynchronous stream workers write only to request-owned
+// buffers and response finalization snapshots and closes them without touching a
+// reused pooled Gin context.
+type apiResponseMemoryCapture struct {
+	mu       sync.Mutex
+	closed   bool
+	attempts []*upstreamAttempt
+}
+
+func (c *apiResponseMemoryCapture) setAttempts(attempts []*upstreamAttempt) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return
+	}
+	c.attempts = append(c.attempts[:0], attempts...)
+}
+
+func (c *apiResponseMemoryCapture) SnapshotAPIResponse() []byte {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	return renderAggregatedResponse(c.attempts)
+}
+
+func (c *apiResponseMemoryCapture) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	c.attempts = nil
+}
+
+func memoryResponseCaptureFrom(ginCtx *gin.Context) *apiResponseMemoryCapture {
+	if ginCtx == nil {
+		return nil
+	}
+	value, exists := ginCtx.Get(logging.APIResponseSnapshotterContextKey)
+	if !exists {
+		return nil
+	}
+	capture, _ := value.(*apiResponseMemoryCapture)
+	return capture
+}
+
+// APIResponseStreamLogger binds upstream response chunk and error logging to the
+// current HTTP request and attempt before an asynchronous stream goroutine starts.
+// It retains no *gin.Context reference, so late callbacks after request cancellation
+// or Gin context reuse can never race with or pollute a subsequent request.
+type APIResponseStreamLogger struct {
+	mu             sync.Mutex
+	ctx            context.Context
+	capture        *logging.DeferredAPICapture
+	deferredOnly   bool
+	attempt        *upstreamAttempt
+	responseSource *logging.FileBodySource
+	memoryCapture  *apiResponseMemoryCapture
+}
+
+// BindAPIResponseStreamLogger captures the current request's logging targets synchronously
+// so an asynchronous stream worker never reads or mutates a pooled Gin context.
+func BindAPIResponseStreamLogger(ctx context.Context, cfg *config.Config) *APIResponseStreamLogger {
+	if cfg == nil || cfg.CommercialMode {
+		return nil
+	}
+	if !requestLogCaptureEnabled(cfg) {
+		capture := resolveDeferredAPICapture(ctx, cfg)
+		if capture == nil {
+			return nil
+		}
+		return &APIResponseStreamLogger{
+			ctx:          ctx,
+			capture:      capture,
+			deferredOnly: true,
+		}
+	}
+	ginCtx := ginContextFrom(ctx)
+	if ginCtx == nil {
+		return nil
+	}
+	mem := memoryResponseCaptureFrom(ginCtx)
+	if mem != nil {
+		mem.mu.Lock()
+	}
+	attempts, attempt := ensureAttempt(ginCtx)
+	ensureResponseIntro(ginCtx, attempt)
+	capture := logging.DeferredAPICaptureFromContext(ctx)
+	if capture == nil {
+		capture = deferredResponseCaptureFrom(ginCtx)
+	}
+	ginCtx.Set(logging.APIResponseCapturedContextKey, true)
+	responseSource := attempt.responseSource
+	if responseSource == nil {
+		responseSource = apiResponseSourceOrNil(ginCtx)
+		attempt.responseSource = responseSource
+	}
+	if responseSource != nil {
+		if mem != nil {
+			mem.mu.Unlock()
+		}
+		return &APIResponseStreamLogger{
+			ctx:            ctx,
+			capture:        capture,
+			attempt:        attempt,
+			responseSource: responseSource,
+		}
+	}
+	if mem == nil {
+		mem = &apiResponseMemoryCapture{
+			attempts: append([]*upstreamAttempt(nil), attempts...),
+		}
+		ginCtx.Set(logging.APIResponseSnapshotterContextKey, mem)
+	} else {
+		if !mem.closed {
+			mem.attempts = append(mem.attempts[:0], attempts...)
+		}
+		mem.mu.Unlock()
+	}
+	return &APIResponseStreamLogger{
+		ctx:           ctx,
+		capture:       capture,
+		attempt:       attempt,
+		memoryCapture: mem,
+	}
+}
+
+// AppendChunk appends an upstream response chunk to the bound request attempt.
+func (l *APIResponseStreamLogger) AppendChunk(chunk []byte) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.capture != nil && l.capture.IsClosed() {
+		return
+	}
+	if l.ctx != nil && l.ctx.Err() != nil {
+		return
+	}
+	if l.deferredOnly {
+		l.capture.AppendResponseChunk(chunk)
+		return
+	}
+	data := bytes.TrimSpace(chunk)
+	if len(data) == 0 {
+		return
+	}
+	if l.responseSource != nil {
+		l.attempt.mu.Lock()
+		defer l.attempt.mu.Unlock()
+		appendChunkToAttempt(l.attempt, data, func(payload []byte) bool {
+			updateTrailingNewlines(l.attempt, payload)
+			if errWrite := l.responseSource.AppendBytes(payload); errWrite != nil {
+				if (l.capture == nil || !l.capture.IsClosed()) && (l.ctx == nil || l.ctx.Err() == nil) {
+					log.WithError(errWrite).Warn("failed to append api response log part")
+				}
+				return false
+			}
+			return true
+		})
+		return
+	}
+	if l.memoryCapture == nil {
+		return
+	}
+	l.memoryCapture.mu.Lock()
+	defer l.memoryCapture.mu.Unlock()
+	if l.memoryCapture.closed {
+		return
+	}
+	appendChunkToAttempt(l.attempt, data, func(payload []byte) bool {
+		updateTrailingNewlines(l.attempt, payload)
+		if l.attempt.response == nil {
+			l.attempt.response = &strings.Builder{}
+		}
+		l.attempt.response.Write(payload)
+		return true
+	})
+}
+
+// RecordError retains a local stream failure on the bound request capture.
+func (l *APIResponseStreamLogger) RecordError(err error) {
+	if l == nil || err == nil || l.capture == nil {
+		return
+	}
+	l.capture.RecordResponseError(err)
+}
+
 // AppendAPIResponseChunk appends an upstream response chunk to Gin context for request logging.
 func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byte) {
 	if !requestLogCaptureEnabled(cfg) {
@@ -355,19 +674,45 @@ func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byt
 	if ginCtx == nil {
 		return
 	}
+	mem := memoryResponseCaptureFrom(ginCtx)
+	if mem != nil {
+		mem.mu.Lock()
+		defer mem.mu.Unlock()
+	}
 	attempts, attempt := ensureAttempt(ginCtx)
 	ensureResponseIntro(ginCtx, attempt)
 
+	appendChunkToAttempt(attempt, data, func(payload []byte) bool {
+		writeAttemptResponse(ginCtx, attempt, payload)
+		return true
+	})
+	if mem != nil && !mem.closed {
+		mem.attempts = append(mem.attempts[:0], attempts...)
+	}
+
+	updateAggregatedResponseIfMemoryBacked(ginCtx, attempts)
+}
+
+func appendChunkToAttempt(attempt *upstreamAttempt, data []byte, write func([]byte) bool) {
+	if attempt == nil || len(data) == 0 {
+		return
+	}
 	if !attempt.headersWritten {
 		builder := &strings.Builder{}
 		builder.WriteString("Headers:\n")
 		writeHeaders(builder, nil)
-		writeAttemptResponse(ginCtx, attempt, []byte(builder.String()))
+		if !write([]byte(builder.String())) {
+			return
+		}
 		attempt.headersWritten = true
-		writeAttemptResponse(ginCtx, attempt, []byte("\n"))
+		if !write([]byte("\n")) {
+			return
+		}
 	}
 	if !attempt.bodyStarted {
-		writeAttemptResponse(ginCtx, attempt, []byte("Body:\n"))
+		if !write([]byte("Body:\n")) {
+			return
+		}
 		attempt.bodyStarted = true
 	}
 	currentChunkIsSSEEvent := bytes.HasPrefix(data, []byte("event:"))
@@ -377,13 +722,15 @@ func AppendAPIResponseChunk(ctx context.Context, cfg *config.Config, chunk []byt
 		if attempt.prevWasSSEEvent && currentChunkIsSSEData {
 			separator = "\n"
 		}
-		writeAttemptResponse(ginCtx, attempt, []byte(separator))
+		if !write([]byte(separator)) {
+			return
+		}
 	}
-	writeAttemptResponse(ginCtx, attempt, data)
+	if !write(data) {
+		return
+	}
 	attempt.bodyHasContent = true
 	attempt.prevWasSSEEvent = currentChunkIsSSEEvent
-
-	updateAggregatedResponseIfMemoryBacked(ginCtx, attempts)
 }
 
 // RecordAPIWebsocketRequest stores an upstream websocket request event in Gin context.
@@ -603,10 +950,17 @@ func ensureResponseIntro(ginCtx *gin.Context, attempt *upstreamAttempt) {
 	attempts := getAttempts(ginCtx)
 	for i := len(attempts) - 1; i >= 0; i-- {
 		previousAttempt := attempts[i]
-		if previousAttempt == nil || previousAttempt == attempt || !previousAttempt.responseIntroWritten {
+		if previousAttempt == nil || previousAttempt == attempt {
 			continue
 		}
-		if missingNewlines := 2 - previousAttempt.trailingNewlines; missingNewlines > 0 {
+		previousAttempt.mu.Lock()
+		introWritten := previousAttempt.responseIntroWritten
+		trailingNewlines := previousAttempt.trailingNewlines
+		previousAttempt.mu.Unlock()
+		if !introWritten {
+			continue
+		}
+		if missingNewlines := 2 - trailingNewlines; missingNewlines > 0 {
 			writeAttemptResponse(ginCtx, attempt, []byte(strings.Repeat("\n", missingNewlines)))
 		}
 		break
@@ -617,7 +971,7 @@ func ensureResponseIntro(ginCtx *gin.Context, attempt *upstreamAttempt) {
 	attempt.responseIntroWritten = true
 }
 
-func writeAttemptResponse(ginCtx *gin.Context, attempt *upstreamAttempt, payload []byte) {
+func updateTrailingNewlines(attempt *upstreamAttempt, payload []byte) {
 	if attempt == nil || len(payload) == 0 {
 		return
 	}
@@ -629,6 +983,13 @@ func writeAttemptResponse(ginCtx *gin.Context, attempt *upstreamAttempt, payload
 		trailingNewlines += attempt.trailingNewlines
 	}
 	attempt.trailingNewlines = trailingNewlines
+}
+
+func writeAttemptResponse(ginCtx *gin.Context, attempt *upstreamAttempt, payload []byte) {
+	if attempt == nil || len(payload) == 0 {
+		return
+	}
+	updateTrailingNewlines(attempt, payload)
 	if attempt.responseSource == nil {
 		attempt.responseSource = apiResponseSourceOrNil(ginCtx)
 	}
@@ -670,10 +1031,7 @@ func updateAggregatedResponseIfMemoryBacked(ginCtx *gin.Context, attempts []*ups
 	updateAggregatedResponse(ginCtx, attempts)
 }
 
-func updateAggregatedResponse(ginCtx *gin.Context, attempts []*upstreamAttempt) {
-	if ginCtx == nil {
-		return
-	}
+func renderAggregatedResponse(attempts []*upstreamAttempt) []byte {
 	var builder strings.Builder
 	for _, attempt := range attempts {
 		if attempt == nil || attempt.response == nil {
@@ -688,7 +1046,17 @@ func updateAggregatedResponse(ginCtx *gin.Context, attempts []*upstreamAttempt) 
 	if responseText := builder.String(); responseText != "" && !strings.HasSuffix(responseText, "\n") {
 		builder.WriteString("\n")
 	}
-	ginCtx.Set(apiResponseKey, []byte(builder.String()))
+	if builder.Len() == 0 {
+		return nil
+	}
+	return []byte(builder.String())
+}
+
+func updateAggregatedResponse(ginCtx *gin.Context, attempts []*upstreamAttempt) {
+	if ginCtx == nil {
+		return
+	}
+	ginCtx.Set(apiResponseKey, renderAggregatedResponse(attempts))
 }
 
 func apiRequestSource(ginCtx *gin.Context) (*logging.FileBodySource, bool) {
@@ -764,8 +1132,15 @@ func writeHeaders(builder *strings.Builder, headers http.Header) {
 	if builder == nil {
 		return
 	}
+	writeHeadersTo(builder, headers)
+}
+
+func writeHeadersTo(w io.StringWriter, headers http.Header) {
+	if w == nil {
+		return
+	}
 	if len(headers) == 0 {
-		builder.WriteString("<none>\n")
+		_, _ = w.WriteString("<none>\n")
 		return
 	}
 	keys := make([]string, 0, len(headers))
@@ -776,12 +1151,12 @@ func writeHeaders(builder *strings.Builder, headers http.Header) {
 	for _, key := range keys {
 		values := headers[key]
 		if len(values) == 0 {
-			builder.WriteString(fmt.Sprintf("%s:\n", key))
+			_, _ = w.WriteString(fmt.Sprintf("%s:\n", key))
 			continue
 		}
 		for _, value := range values {
 			masked := util.MaskSensitiveHeaderValue(key, value)
-			builder.WriteString(fmt.Sprintf("%s: %s\n", key, masked))
+			_, _ = w.WriteString(fmt.Sprintf("%s: %s\n", key, masked))
 		}
 	}
 }
@@ -832,17 +1207,17 @@ func SummarizeErrorBody(contentType string, body []byte) string {
 	}
 	if isHTML {
 		if title := extractHTMLTitle(body); title != "" {
-			return title
+			return logging.RedactCredentialSecrets(title)
 		}
 		return "[html body omitted]"
 	}
 
 	// Try to extract error message from JSON response
 	if message := extractJSONErrorMessage(body); message != "" {
-		return message
+		return logging.RedactCredentialSecrets(message)
 	}
 
-	return string(body)
+	return logging.RedactCredentialSecrets(string(body))
 }
 
 func extractHTMLTitle(body []byte) string {

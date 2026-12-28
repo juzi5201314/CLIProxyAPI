@@ -10,7 +10,7 @@ import (
 // ApplyCodexHeaderPolicy runs after provider and model header rules so explicit
 // operator policy cannot be undone by a catalog's older client identity.
 // An absent policy preserves the legacy per-credential cloaking opt-out.
-func ApplyCodexHeaderPolicy(headers, downstream http.Header, identity config.CodexClientIdentityConfig, cloakingDisabled bool) {
+func ApplyCodexHeaderPolicy(headers, downstream http.Header, identity config.CodexClientIdentityConfig, cloakingDisabled bool, oauthUserAgent string) {
 	if headers == nil {
 		return
 	}
@@ -54,7 +54,10 @@ func ApplyCodexHeaderPolicy(headers, downstream http.Header, identity config.Cod
 		}
 	default:
 		if !cloakingDisabled {
-			setHeader("User-Agent", identity.UserAgent())
+			if oauthUserAgent == "" {
+				oauthUserAgent = identity.UserAgent()
+			}
+			setHeader("User-Agent", oauthUserAgent)
 		}
 	}
 	switch identity.VersionMode {

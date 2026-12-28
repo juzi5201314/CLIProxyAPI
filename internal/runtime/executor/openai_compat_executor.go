@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -22,6 +23,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -107,6 +109,9 @@ func (e *OpenAICompatExecutor) HttpRequest(ctx context.Context, auth *cliproxyau
 }
 
 func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
+		return resp, statusErr{code: http.StatusNotFound, msg: "OpenAI-compatible providers do not support Decisions"}
+	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
@@ -120,12 +125,12 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
 		if opts.Alt == "responses/compact" {
-			if errExpand := helps.ExpandRecognizedResponsesCompactionCapsules(&req, &opts); errExpand != nil {
-				return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+			if errExpand := helps.ExpandRecognizedResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+				return resp, compactionExpandError(errExpand)
 			}
 		} else {
-			if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
-				return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+				return resp, compactionExpandError(errExpand)
 			}
 			if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 				return e.executeOpenAICompatResponsesCompaction(ctx, auth, req, opts, baseURL, apiKey, compat)
@@ -166,7 +171,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	doc := ojson.NewDoc(translated)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return resp, err
 	}
 
@@ -255,9 +260,13 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	// Ensure we at least record the request even if upstream doesn't return usage
 	// Translate response back to source format when needed
 	var param any
+	var patch helps.OpenAICompatApplyPatch
+	if to == sdktranslator.FormatOpenAI && responseFormat == sdktranslator.FormatOpenAIResponse {
+		ctx = context.WithValue(ctx, translatorcommon.ChatApplyPatchKey{}, &patch)
+	}
 	out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, body, &param)
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
-		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage, diagnostic: patch.Diagnostic}
 	}
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
@@ -362,6 +371,9 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 }
 
 func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
+	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "Decisions does not support streaming"}
+	}
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
@@ -374,8 +386,8 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseURL, apiKey string, compat *config.OpenAICompatibility) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
-		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
-			return nil, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return nil, compactionExpandError(errExpand)
 		}
 		if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 			return e.executeOpenAICompatResponsesCompactionStream(ctx, auth, req, opts, baseURL, apiKey, compat)
@@ -410,7 +422,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	doc := ojson.NewDoc(translated)
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return nil, err
 	}
 
@@ -503,15 +515,32 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		scanner.Buffer(nil, 52_428_800) // 50MB
 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
 		var param any
-		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
+		var patch helps.OpenAICompatApplyPatch
+		translationCtx := ctx
+		if responseFormat == sdktranslator.FormatOpenAIResponse {
+			translationCtx = context.WithValue(ctx, translatorcommon.ChatApplyPatchKey{}, &patch)
+		}
+		helps.InitializeApplyPatchStream(translationCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, &param)
 		var streamUsage helps.StreamUsageBuffer
 		var seenDone bool
+		var terminalDelivered bool
 		var sawFinishReason bool
 		var streamFailed bool
 		var streamAborted bool
 		var upstreamEvent string
 		var frameData [][]byte
-		defer streamUsage.Publish(ctx, reporter)
+		defer func() {
+			if errCtx := ctx.Err(); (streamAborted || errCtx != nil) && !seenDone && !terminalDelivered && !streamFailed {
+				if errCtx == nil {
+					errCtx = context.Canceled
+				}
+				if !streamUsage.PublishFailure(ctx, reporter, errCtx) {
+					reporter.PublishFailure(ctx, errCtx)
+				}
+				return
+			}
+			streamUsage.Publish(ctx, reporter)
+		}()
 
 		publishStreamError := func(streamErr statusErr, containsPayload bool) {
 			loggedErr := streamErr
@@ -527,6 +556,28 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			case <-ctx.Done():
 			}
 			streamFailed = true
+		}
+
+		// EOF can itself fail validation. Read the diagnostic after translation or finalization.
+		deliverTranslated := func(chunks [][]byte) bool {
+			patchErr := statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage, diagnostic: patch.Diagnostic}
+			failed := helps.RecordApplyPatchStreamFailure(ctx, param, reporter, patchErr)
+			for i := range chunks {
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
+					if openAICompatChunkIsTerminal(responseFormat, chunks[i]) {
+						terminalDelivered = true
+					}
+				case <-ctx.Done():
+					streamAborted = true
+					return true
+				}
+			}
+			if failed {
+				publishStreamError(patchErr, false)
+				return true
+			}
+			return false
 		}
 
 		processFrame := func() bool {
@@ -576,22 +627,13 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			}
 			helps.ObserveChatTokenEvent(reporter, dataPayload)
 			streamLine := append([]byte("data: "), dataPayload...)
-			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, streamLine, &param, claudeInputTokens)
-			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
-			for i := range chunks {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
-				case <-ctx.Done():
-					streamAborted = true
-					return true
-				}
-			}
-			if helps.ApplyPatchTranslationError(param) != nil {
-				publishStreamError(statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}, false)
+			chunks := helps.TranslateStreamWithClaudeInputTokens(translationCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, streamLine, &param, claudeInputTokens)
+			if deliverTranslated(chunks) {
 				return true
 			}
 			if isDone {
 				seenDone = true
+				terminalDelivered = true
 				return true
 			}
 			return false
@@ -629,22 +671,15 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 		if errScan == nil && !seenDone && !streamFailed && !streamAborted && len(frameData) > 0 {
 			_ = processFrame()
 		}
-		if !streamFailed && !streamAborted && helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
+		if !streamFailed && !streamAborted && deliverTranslated(helps.FinalizeApplyPatchStream(param)) {
 			return
 		}
 		if !streamFailed && !streamAborted && !seenDone && errScan == nil && responseFormat == sdktranslator.FormatOpenAIResponse && ctx.Err() == nil && helps.CanFinalizeResponseStream(param) {
-			finalChunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("data: [DONE]"), &param, claudeInputTokens)
-			for _, finalChunk := range finalChunks {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: finalChunk}:
-				case <-ctx.Done():
-					streamAborted = true
-				}
-				if streamAborted {
-					break
-				}
+			finalChunks := helps.TranslateStreamWithClaudeInputTokens(translationCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, []byte("data: [DONE]"), &param, claudeInputTokens)
+			if deliverTranslated(finalChunks) {
+				return
 			}
-			if len(finalChunks) > 0 && !streamAborted {
+			if len(finalChunks) > 0 {
 				seenDone = true
 			}
 		}
@@ -652,6 +687,9 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			return
 		}
 		if errScan != nil && !seenDone {
+			if terminalDelivered && openAICompatIsContextCancelErr(ctx, errScan) {
+				return
+			}
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
 			if !streamUsage.PublishFailure(ctx, reporter, errScan) {
 				reporter.PublishFailure(ctx, errScan)
@@ -660,7 +698,10 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():
 			}
-		} else if !seenDone {
+		} else if !seenDone && !terminalDelivered {
+			if ctx.Err() != nil {
+				return
+			}
 			// Without a translator-confirmed terminal state, a clean Responses or Claude EOF
 			// without [DONE] remains a failed stream instead of completing it.
 			if responseFormat == sdktranslator.FormatOpenAIResponse || (responseFormat == sdktranslator.FormatClaude && !sawFinishReason) {
@@ -685,6 +726,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
 				case <-ctx.Done():
+					streamAborted = true
 					return
 				}
 			}
@@ -787,12 +829,21 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 		streamUsage.SetRequestPayload(payload, contentType)
 		usageObserver := helps.NewOpenAIStreamUsageObserver(&streamUsage, streamScannerBuffer)
 		observer := helps.NewStreamResponseModelObserver(reporter)
+		requestedImages := openAICompatRequestedImageCount(payload, contentType)
+		var streamCompleted bool
+		var streamFailed bool
 		defer func() {
 			observer.Finish()
 			if errClose := httpResp.Body.Close(); errClose != nil {
 				log.Errorf("openai compat executor: close response body error: %v", errClose)
 			}
 			usageObserver.Finish()
+			if errCtx := ctx.Err(); errCtx != nil && !streamCompleted && !streamFailed {
+				if !streamUsage.PublishFailure(ctx, reporter, errCtx) {
+					reporter.PublishFailure(ctx, errCtx)
+				}
+				return
+			}
 			streamUsage.Publish(ctx, reporter)
 			reporter.EnsurePublished(ctx)
 		}()
@@ -806,12 +857,19 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 				usageObserver.Feed(chunk)
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
+					if detail, okDetail := streamUsage.Detail(); okDetail && detail.ImageCount != nil && *detail.ImageCount >= requestedImages {
+						streamCompleted = true
+					}
 				case <-ctx.Done():
 					return
 				}
 			}
 			if errRead != nil {
 				if errRead != io.EOF {
+					if streamCompleted && openAICompatIsContextCancelErr(ctx, errRead) {
+						return
+					}
+					streamFailed = true
 					helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 					observer.Finish()
 					usageObserver.Finish()
@@ -822,6 +880,8 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 					case out <- cliproxyexecutor.StreamChunk{Err: errRead}:
 					case <-ctx.Done():
 					}
+				} else if ctx.Err() == nil {
+					streamCompleted = true
 				}
 				return
 			}
@@ -833,7 +893,19 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseURL, apiKey string, compat *config.OpenAICompatibility) (cliproxyexecutor.Response, error) {
 	var resp cliproxyexecutor.Response
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel)
+	sourcePayload := helps.ResponsesCompactionSourcePayload(req, opts)
+	decision := helps.EvaluatePluginCompaction(ctx, e.Identifier(), req, opts, baseModel, sourcePayload)
+	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
+		return resp, errReject
+	}
+	if helps.PluginCompactionHasTakeover(decision) {
+		return helps.BuildPluginCompactionResponse(ctx, nil, auth, e.Identifier(), req, opts, baseModel, decision)
+	}
+
+	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(sourcePayload, baseModel, decision, false)
+	if errPrep != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
+	}
 	summaryReq := req
 	summaryReq.Payload = summaryPayload
 	summaryOpts := opts
@@ -842,18 +914,19 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompaction(ctx contex
 	summaryOpts.OriginalRequest = nil
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
+	summaryOpts.CompactionHooks = nil
 
 	summaryResp, errSummary := e.executeWithCredentials(ctx, auth, summaryReq, summaryOpts, baseURL, apiKey, compat)
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
+	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, e.Identifier(), req.Model, baseModel, opts, decision, summaryResp.Payload)
 	if errBuild != nil {
 		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
 	}
 	return cliproxyexecutor.Response{
 		Payload: respPayload,
-		Headers: summaryResp.Headers,
+		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
 	}, nil
 }
 
@@ -882,9 +955,12 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompactionStream(ctx 
 }
 
 func (e *OpenAICompatExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if opts.SourceFormat == sdktranslator.FormatOpenAIDecisions {
+		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: "Decisions does not support token counting"}
+	}
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
-		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
-			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+		if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, e.Identifier()); errExpand != nil {
+			return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
 		}
 	}
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
@@ -905,7 +981,7 @@ func (e *OpenAICompatExecutor) CountTokens(ctx context.Context, auth *cliproxyau
 	modelForCounting := baseModel
 
 	doc := ojson.NewDoc(translated)
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 
@@ -958,6 +1034,71 @@ func openAICompatAuthHasRefreshToken(auth *cliproxyauth.Auth) bool {
 		return true
 	}
 	return false
+}
+
+func openAICompatIsContextCancelErr(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		if cause := context.Cause(ctx); cause != nil && errors.Is(err, cause) {
+			return true
+		}
+	}
+	return false
+}
+
+func openAICompatChunkIsTerminal(responseFormat sdktranslator.Format, chunk []byte) bool {
+	switch responseFormat {
+	case sdktranslator.FormatClaude:
+		return bytes.Contains(chunk, []byte(`"type":"message_stop"`))
+	case sdktranslator.FormatOpenAIResponse:
+		return bytes.Contains(chunk, []byte(`"type":"response.completed"`)) || bytes.Contains(chunk, []byte(`"type":"response.incomplete"`))
+	default:
+		return false
+	}
+}
+
+func openAICompatRequestedImageCount(payload []byte, contentType string) int64 {
+	if len(payload) == 0 {
+		return 1
+	}
+	if json.Valid(payload) {
+		if n := ojson.GetBytesNoCopy(payload, "n").Int(); n > 1 {
+			return n
+		}
+		return 1
+	}
+	mediaType, params, errParse := mime.ParseMediaType(contentType)
+	if errParse != nil || !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mediaType)), "multipart/") {
+		return 1
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if boundary == "" {
+		return 1
+	}
+	reader := multipart.NewReader(bytes.NewReader(payload), boundary)
+	for {
+		part, errNext := reader.NextPart()
+		if errNext != nil {
+			break
+		}
+		if part.FormName() == "n" {
+			raw, errRead := io.ReadAll(io.LimitReader(part, 32))
+			_ = part.Close()
+			if errRead == nil {
+				if n, errConv := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); errConv == nil && n > 1 {
+					return n
+				}
+			}
+			return 1
+		}
+		_ = part.Close()
+	}
+	return 1
 }
 
 func openAICompatImageEndpointPath(opts cliproxyexecutor.Options) string {
@@ -1283,17 +1424,38 @@ func openAICompatStreamDataError(payload []byte, eventName string) (statusErr, b
 	return statusErr{code: status, msg: string(payload)}, true
 }
 
+func compactionExpandError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var hookErr *helps.CompactionHookError
+	if errors.As(err, &hookErr) {
+		return hookErr
+	}
+	return statusErr{code: http.StatusBadRequest, msg: err.Error()}
+}
+
 type statusErr struct {
-	code               int
-	msg                string
-	retryAfter         *time.Duration
-	credentialScoped   bool
-	streamTruncated    bool
-	transientRateLimit bool
-	transientTransport bool
-	tosViolation       bool
-	tosAppealURL       string
-	tosAppealURLText   string
+	code                         int
+	msg                          string
+	cause                        error
+	retryAfter                   *time.Duration
+	requestScoped                bool
+	requestStop                  bool
+	credentialScoped             bool
+	unauthorizedRefreshAttempted bool
+	alternateTokenUnauthorized   bool
+	unclassifiedUnauthorized     bool
+	terminalUnauthorized         bool
+	streamTruncated              bool
+	transientRateLimit           bool
+	transientTransport           bool
+	tosViolation                 bool
+	validationRequired           bool
+	tosPoolPaused                bool
+	aicodeScopeMissing           bool
+	tosAppealURL                 string
+	tosAppealURLText             string
 	// diagnostic is a content-free detail for logs only; it never reaches clients.
 	diagnostic string
 }
@@ -1304,9 +1466,16 @@ func (e statusErr) Error() string {
 	}
 	return fmt.Sprintf("status %d", e.code)
 }
-func (e statusErr) StatusCode() int            { return e.code }
-func (e statusErr) RetryAfter() *time.Duration { return e.retryAfter }
-func (e statusErr) IsCredentialScoped() bool   { return e.credentialScoped }
+func (e statusErr) Unwrap() error                        { return e.cause }
+func (e statusErr) StatusCode() int                      { return e.code }
+func (e statusErr) RetryAfter() *time.Duration           { return e.retryAfter }
+func (e statusErr) IsRequestScoped() bool                { return e.requestScoped }
+func (e statusErr) IsRequestStop() bool                  { return e.requestStop }
+func (e statusErr) IsCredentialScoped() bool             { return e.credentialScoped }
+func (e statusErr) IsUnauthorizedRefreshAttempted() bool { return e.unauthorizedRefreshAttempted }
+func (e statusErr) IsAlternateTokenUnauthorized() bool   { return e.alternateTokenUnauthorized }
+func (e statusErr) IsUnclassifiedUnauthorized() bool     { return e.unclassifiedUnauthorized }
+func (e statusErr) IsTerminalUnauthorized() bool         { return e.terminalUnauthorized }
 
 // LogDiagnostic lets upstream failure logs explain a sanitized client message.
 func (e statusErr) LogDiagnostic() string { return e.diagnostic }
@@ -1323,6 +1492,10 @@ func (e statusErr) IsTransientRateLimit() bool { return e.transientRateLimit }
 // reason=TOS_VIOLATION. The conductor must deactivate the credential rather
 // than cool it, so sibling credentials are not hammered during a sweep.
 func (e statusErr) IsTerminalTOSViolation() bool { return e.tosViolation }
+
+// IsAntigravityTOSPoolPaused marks the local protective 503 error returned
+// while the Antigravity pool is paused after a TOS_VIOLATION.
+func (e statusErr) IsAntigravityTOSPoolPaused() bool { return e.tosPoolPaused }
 
 // TOSAppealMetadata exposes the operator-facing appeal detail extracted from
 // the ErrorInfo metadata so the conductor can persist it on the auth record.
@@ -1343,6 +1516,15 @@ func (e statusErr) TOSAppealMetadata() map[string]string {
 func (e statusErr) ErrorCode() string {
 	if e.tosViolation {
 		return "tos_violation"
+	}
+	if e.validationRequired {
+		return "validation_required"
+	}
+	if e.tosPoolPaused {
+		return cliproxyauth.ErrorCodeAntigravityTOSPoolPaused
+	}
+	if e.aicodeScopeMissing {
+		return cliproxyauth.ErrorCodeAntigravityAICodeScopeMissing
 	}
 	if e.transientTransport {
 		return cliproxyauth.ErrorCodeTransientTransport

@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/requestdb"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	responsesclaude "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/claude/openai/responses"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers/openai"
@@ -138,6 +139,9 @@ func (s *Server) UpdateClientsContext(ctx context.Context, cfg *config.Config) b
 
 	if oldCfg != nil && !reflect.DeepEqual(oldCfg.Antigravity.ConnectionPool, cfg.Antigravity.ConnectionPool) {
 		executor.ResetAntigravityTransports()
+	}
+	if oldCfg != nil && !reflect.DeepEqual(oldCfg.Meta.ConnectionPool, cfg.Meta.ConnectionPool) {
+		helps.ResetMetaTransports()
 	}
 
 	if s.handlers != nil && s.handlers.AuthManager != nil {
@@ -298,9 +302,11 @@ func configuredSignatureCacheEnabled(cfg *config.Config) bool {
 func applySignatureCacheConfig(oldCfg, cfg *config.Config) {
 	newVal := configuredSignatureCacheEnabled(cfg)
 	newStrict := configuredSignatureBypassStrict(cfg)
+	newTTL := cfg.EffectiveThoughtSignatureTTL()
 	if oldCfg == nil {
 		cache.SetSignatureCacheEnabled(newVal)
 		cache.SetSignatureBypassStrictMode(newStrict)
+		cache.SetThoughtSignatureTTL(newTTL)
 		return
 	}
 
@@ -312,6 +318,10 @@ func applySignatureCacheConfig(oldCfg, cfg *config.Config) {
 	oldStrict := configuredSignatureBypassStrict(oldCfg)
 	if oldStrict != newStrict {
 		cache.SetSignatureBypassStrictMode(newStrict)
+	}
+
+	if oldCfg.EffectiveThoughtSignatureTTL() != newTTL {
+		cache.SetThoughtSignatureTTL(newTTL)
 	}
 }
 

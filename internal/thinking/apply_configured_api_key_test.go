@@ -217,6 +217,49 @@ func TestApplyThinkingWithModelInfoUsesOpenRouterVisibility(t *testing.T) {
 	}
 }
 
+func TestCodexPersistentWireEffort(t *testing.T) {
+	const baseline = `{"reasoning":{"effort":"disabled","context":"all_turns"}}`
+	const update = `{"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`
+	for _, tc := range []struct {
+		name, model, source, body string
+		updates                   bool
+		want                      string
+	}{
+		{"baseline", "gpt-6.3-astra", "openai-response", baseline, false, "disabled"},
+		{"native baseline", "gpt-6.3-astra", "codex", baseline, true, "disabled"},
+		{"preserve update", "gpt-6.3-astra", "openai-response", update, true, "high"},
+		{"collapse update", "gpt-6.3-astra", "openai-response", update, false, "disabled"},
+		{"suffix wins", "gpt-6.3-astra(high)", "openai-response", baseline, false, "high"},
+		{"disabled suffix", "gpt-6.3-astra(disabled)", "openai-response", baseline, false, "disabled"},
+		{"persistent suffix", "gpt-6.3-astra(persistent)", "openai-response", baseline, false, "persistent"},
+		{"model without a persistent declaration", "gpt-6.2-astra", "openai-response", baseline, false, "disabled"},
+		{"update without a persistent declaration", "gpt-6.2-astra", "openai-response", update, true, "high"},
+		{"translated chat effort", "gpt-6.3-astra", "openai", baseline, false, "disabled"},
+		{"literal persistent effort", "gpt-6.3-astra", "openai-response", `{"reasoning":{"effort":"persistent"}}`, false, "persistent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := registry.LookupStaticModelInfo(thinking.ParseSuffix(tc.model).ModelName)
+			info.SupportConfigurationUpdate = tc.updates
+			out, err := thinking.ApplyThinkingWithModelInfo([]byte(tc.body), []byte(tc.body), tc.model, tc.source, "codex", "codex", info)
+			if err != nil {
+				t.Fatalf("unexpected validation result: err=%v, body=%s", err, out)
+			}
+			if wantContext := ojson.GetBytesNoCopy([]byte(tc.body), "reasoning.context").String(); ojson.GetBytesNoCopy(out, "reasoning.context").String() != wantContext {
+				t.Fatalf("reasoning context changed: %s", out)
+			}
+			if got := ojson.GetBytes(out, "reasoning.effort").String(); got != tc.want {
+				t.Fatalf("got %q, want %q: %s", got, tc.want, out)
+			}
+			if tc.updates && string(out) != tc.body {
+				t.Fatalf("native timeline changed: %s", out)
+			}
+			if !tc.updates && ojson.GetBytes(out, "input.0").Exists() {
+				t.Fatalf("unsupported update retained: %s", out)
+			}
+		})
+	}
+}
+
 func TestApplyConfigurationUpdateCrossProtocol(t *testing.T) {
 	const source = `{"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}},{"role":"user","content":"ok"},{"type":"configuration_update","reasoning":{"effort":"high"}}]}`
 	tests := []struct {

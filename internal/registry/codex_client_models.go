@@ -4,39 +4,13 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
-	"math"
-	"strings"
-	"sync"
 
-	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 	log "github.com/sirupsen/logrus"
 )
 
 //go:embed models/codex_client_models.json
 var embeddedCodexClientModelsJSON []byte
-
-type codexClientModelsPayload struct {
-	Models []map[string]any `json:"models"`
-}
-
-type codexClientModelsStore struct {
-	mu                       sync.RWMutex
-	data                     []byte
-	revision                 uint64
-	responsesLiteMap         map[string]bool
-	thinkingLevelsMap        map[string][]string
-	baseInstructionsMap      map[string]string
-	defaultCodexInstructions string
-}
-
-type codexClientCatalogIndex struct {
-	responsesLiteMap         map[string]bool
-	thinkingLevelsMap        map[string][]string
-	baseInstructionsMap      map[string]string
-	defaultCodexInstructions string
-}
-
-var codexClientCatalogStore = &codexClientModelsStore{}
 
 func init() {
 	if _, err := loadCodexClientModelsFromBytes(embeddedCodexClientModelsJSON, "embed"); err != nil {
@@ -52,45 +26,31 @@ func GetCodexClientModelsJSON() []byte {
 
 // GetCodexClientModelsRevision returns the current revision of the Codex client model catalog.
 func GetCodexClientModelsRevision() uint64 {
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return codexClientCatalogStore.revision
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codexRevision
 }
 
 // GetCodexClientModelsSnapshot returns a consistent catalog copy and revision.
 // The revision changes only when validated catalog content changes.
 func GetCodexClientModelsSnapshot() ([]byte, uint64) {
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return append([]byte(nil), codexClientCatalogStore.data...), codexClientCatalogStore.revision
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return bytes.Clone(modelsCatalogStore.codexData), modelsCatalogStore.codexRevision
 }
 
-// CodexClientModelUsesResponsesLite reports whether slug is marked
-// use_responses_lite in the active Codex client model catalog.
+// CodexClientModelUsesResponsesLite reports whether the active template requests Responses Lite.
 func CodexClientModelUsesResponsesLite(slug string) bool {
-	slug = strings.ToLower(strings.TrimSpace(slug))
-	if slug == "" {
-		return false
-	}
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return codexClientCatalogStore.responsesLiteMap[slug]
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codex.UsesResponsesLite(slug)
 }
 
-// CodexClientModelThinkingLevels returns a copy of the supported reasoning
-// levels for slug in the active Codex client model catalog, or nil if absent.
+// CodexClientModelThinkingLevels returns a copy of the template's supported reasoning levels.
 func CodexClientModelThinkingLevels(slug string) []string {
-	slug = strings.ToLower(strings.TrimSpace(slug))
-	if slug == "" {
-		return nil
-	}
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	levels := codexClientCatalogStore.thinkingLevelsMap[slug]
-	if len(levels) == 0 {
-		return nil
-	}
-	return append([]string(nil), levels...)
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codex.ThinkingLevels(slug)
 }
 
 const fallbackCodexBaseInstructions = "You are Codex, a coding agent. You and the user share one workspace."
@@ -98,187 +58,53 @@ const fallbackCodexBaseInstructions = "You are Codex, a coding agent. You and th
 // CodexClientModelBaseInstructions returns the base_instructions for slug in the
 // active Codex client model catalog, falling back to the default Codex instructions.
 func CodexClientModelBaseInstructions(slug string) string {
-	slug = strings.ToLower(strings.TrimSpace(slug))
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	if slug != "" {
-		if instructions := strings.TrimSpace(codexClientCatalogStore.baseInstructionsMap[slug]); instructions != "" {
-			return instructions
-		}
-	}
-	if def := strings.TrimSpace(codexClientCatalogStore.defaultCodexInstructions); def != "" {
-		return def
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	if instructions := modelsCatalogStore.codex.BaseInstructions(slug); instructions != "" {
+		return instructions
 	}
 	return fallbackCodexBaseInstructions
 }
 
+type CodexPersistentTemplate = modelcatalog.CodexPersistentTemplate
+
+// CodexClientPersistentTemplate returns the template from the current catalog.
+// The selected route must independently advertise persistent mode.
+func CodexClientPersistentTemplate(slug string) (CodexPersistentTemplate, bool) {
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codex.PersistentTemplate(slug)
+}
+
+// loadCodexClientModelsFromBytes reports whether registered Codex models need refreshing.
 func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
-	index, err := parseAndValidateCodexClientModelsJSON(data)
+	client, err := modelcatalog.ParseCodexClientModels(data)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}
 
-	cloned := append([]byte(nil), data...)
-	codexClientCatalogStore.mu.Lock()
-	defer codexClientCatalogStore.mu.Unlock()
-	if bytes.Equal(codexClientCatalogStore.data, cloned) {
+	store := modelsCatalogStore
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if bytes.Equal(store.codexData, data) {
 		return false, nil
 	}
-	codexClientCatalogStore.data = cloned
-	codexClientCatalogStore.responsesLiteMap = index.responsesLiteMap
-	codexClientCatalogStore.thinkingLevelsMap = index.thinkingLevelsMap
-	codexClientCatalogStore.baseInstructionsMap = index.baseInstructionsMap
-	codexClientCatalogStore.defaultCodexInstructions = index.defaultCodexInstructions
-	codexClientCatalogStore.revision++
+	store.codexData = bytes.Clone(data)
+	store.codex = client
+	store.codexRevision++
+	if store.data == nil {
+		return false, nil
+	}
+	next := *store.data
+	if !next.ApplyCodexEffortUpdates(client) {
+		return false, nil
+	}
+	store.data = &next
 	return true, nil
 }
 
-// ValidateCodexClientModelsJSON validates the fields required to serve a
-// complete Codex client model catalog.
+// ValidateCodexClientModelsJSON checks a candidate before the fetcher selects its source.
 func ValidateCodexClientModelsJSON(data []byte) error {
-	_, err := parseAndValidateCodexClientModelsJSON(data)
+	_, err := modelcatalog.ParseCodexClientModels(data)
 	return err
-}
-
-func parseAndValidateCodexClientModelsJSON(data []byte) (codexClientCatalogIndex, error) {
-	var payload codexClientModelsPayload
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return codexClientCatalogIndex{}, fmt.Errorf("decode Codex client model catalog: %w", err)
-	}
-	if len(payload.Models) == 0 {
-		return codexClientCatalogIndex{}, fmt.Errorf("Codex client model catalog has no models")
-	}
-
-	seen := make(map[string]struct{}, len(payload.Models))
-	index := codexClientCatalogIndex{
-		responsesLiteMap:    make(map[string]bool, len(payload.Models)),
-		thinkingLevelsMap:   make(map[string][]string, len(payload.Models)),
-		baseInstructionsMap: make(map[string]string, len(payload.Models)),
-	}
-	firstInstructions := ""
-	for i, model := range payload.Models {
-		slug, err := requiredCodexClientModelString(model, "slug")
-		if err != nil {
-			return codexClientCatalogIndex{}, fmt.Errorf("Codex client model catalog models[%d]: %w", i, err)
-		}
-		if _, exists := seen[slug]; exists {
-			return codexClientCatalogIndex{}, fmt.Errorf("Codex client model catalog contains duplicate slug %q", slug)
-		}
-		seen[slug] = struct{}{}
-
-		if err = validateCodexClientModel(model); err != nil {
-			return codexClientCatalogIndex{}, fmt.Errorf("Codex client model catalog model %q: %w", slug, err)
-		}
-		lowerSlug := strings.ToLower(slug)
-		if baseInst, ok := model["base_instructions"].(string); ok {
-			trimmedInst := strings.TrimSpace(baseInst)
-			if trimmedInst != "" {
-				index.baseInstructionsMap[lowerSlug] = trimmedInst
-				if firstInstructions == "" {
-					firstInstructions = trimmedInst
-				}
-				if index.defaultCodexInstructions == "" && strings.HasPrefix(trimmedInst, "You are Codex") {
-					index.defaultCodexInstructions = trimmedInst
-				}
-			}
-		}
-		if lite, ok := model["use_responses_lite"].(bool); ok && lite {
-			index.responsesLiteMap[lowerSlug] = true
-		}
-		if rawLevels, ok := model["supported_reasoning_levels"].([]any); ok {
-			levels := make([]string, 0, len(rawLevels))
-			for _, rawLevel := range rawLevels {
-				if entry, okMap := rawLevel.(map[string]any); okMap {
-					if effort, okEffort := entry["effort"].(string); okEffort && strings.TrimSpace(effort) != "" {
-						levels = append(levels, strings.TrimSpace(effort))
-					}
-				}
-			}
-			if len(levels) > 0 {
-				index.thinkingLevelsMap[lowerSlug] = levels
-			}
-		}
-	}
-	if index.defaultCodexInstructions == "" {
-		index.defaultCodexInstructions = firstInstructions
-	}
-	return index, nil
-}
-
-func validateCodexClientModel(model map[string]any) error {
-	for _, field := range []string{
-		"display_name",
-		"description",
-		"base_instructions",
-		"minimal_client_version",
-		"visibility",
-		"default_reasoning_level",
-	} {
-		if _, err := requiredCodexClientModelString(model, field); err != nil {
-			return err
-		}
-	}
-
-	contextWindow, err := requiredCodexClientModelInteger(model, "context_window", true)
-	if err != nil {
-		return err
-	}
-	maxContextWindow, err := requiredCodexClientModelInteger(model, "max_context_window", true)
-	if err != nil {
-		return err
-	}
-	if contextWindow > maxContextWindow {
-		return fmt.Errorf("context_window %d exceeds max_context_window %d", contextWindow, maxContextWindow)
-	}
-	if _, err = requiredCodexClientModelInteger(model, "priority", false); err != nil {
-		return err
-	}
-
-	levels, ok := model["supported_reasoning_levels"].([]any)
-	if !ok || len(levels) == 0 {
-		return fmt.Errorf("field %q must be a non-empty array", "supported_reasoning_levels")
-	}
-	seenLevels := make(map[string]struct{}, len(levels))
-	for i, rawLevel := range levels {
-		level, ok := rawLevel.(map[string]any)
-		if !ok {
-			return fmt.Errorf("field %q entry %d must be an object", "supported_reasoning_levels", i)
-		}
-		effort, errEffort := requiredCodexClientModelString(level, "effort")
-		if errEffort != nil {
-			return fmt.Errorf("field %q entry %d: %w", "supported_reasoning_levels", i, errEffort)
-		}
-		if _, exists := seenLevels[effort]; exists {
-			return fmt.Errorf("field %q contains duplicate effort %q", "supported_reasoning_levels", effort)
-		}
-		seenLevels[effort] = struct{}{}
-	}
-	defaultLevel, _ := requiredCodexClientModelString(model, "default_reasoning_level")
-	if _, ok = seenLevels[defaultLevel]; !ok {
-		return fmt.Errorf("default_reasoning_level %q is not listed in supported_reasoning_levels", defaultLevel)
-	}
-	return nil
-}
-
-func requiredCodexClientModelString(model map[string]any, field string) (string, error) {
-	value, ok := model[field].(string)
-	value = strings.TrimSpace(value)
-	if !ok || value == "" {
-		return "", fmt.Errorf("field %q must be a non-empty string", field)
-	}
-	return value, nil
-}
-
-func requiredCodexClientModelInteger(model map[string]any, field string, positive bool) (int64, error) {
-	value, ok := model[field].(float64)
-	if !ok || math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value || value > math.MaxInt64 {
-		return 0, fmt.Errorf("field %q must be an integer", field)
-	}
-	if positive && value <= 0 {
-		return 0, fmt.Errorf("field %q must be positive", field)
-	}
-	if !positive && value < 0 {
-		return 0, fmt.Errorf("field %q must not be negative", field)
-	}
-	return int64(value), nil
 }

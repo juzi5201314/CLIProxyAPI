@@ -461,9 +461,9 @@ func (a *Auth) VertexOpenAPILocationOverride() string {
 	return ""
 }
 
-// ApplyAuthCustomModelsMetadata synchronizes custom model entries, per-credential model
-// aliases, legacy openapi_models, and Vertex OpenAPI settings from metadata onto auth.Attributes.
-func ApplyAuthCustomModelsMetadata(auth *Auth, metadata map[string]any) {
+// ApplyCredentialModelEntriesMetadata synchronizes model entries and legacy names
+// without changing independently managed aliases or provider settings.
+func ApplyCredentialModelEntriesMetadata(auth *Auth, metadata map[string]any) {
 	if auth == nil {
 		return
 	}
@@ -501,8 +501,22 @@ func ApplyAuthCustomModelsMetadata(auth *Auth, metadata map[string]any) {
 			delete(auth.Attributes, "openapi_models")
 		}
 	}
+}
 
+// ApplyAuthCustomModelsMetadata also projects aliases and Vertex OpenAPI settings.
+func ApplyAuthCustomModelsMetadata(auth *Auth, metadata map[string]any) {
+	if auth == nil {
+		return
+	}
+	source := metadata
+	if source == nil {
+		source = auth.Metadata
+	}
+	ApplyCredentialModelEntriesMetadata(auth, source)
 	aliases := ExtractOAuthModelAliasesFromMetadata(source)
+	if len(aliases) == 0 {
+		aliases = PluginOAuthModelAliasesFromAttributes(auth.Attributes)
+	}
 	SetOAuthModelAliasesAttribute(auth, aliases)
 
 	if strings.EqualFold(strings.TrimSpace(auth.Provider), "vertex") {

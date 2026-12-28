@@ -110,6 +110,17 @@ func (cache *BoundedLRU[K, V]) Purge() {
 	}
 }
 
+// Peek returns the cached value without promoting its LRU recency position.
+func (cache *BoundedLRU[K, V]) Peek(key K) (V, bool) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if element, ok := cache.entries[key]; ok {
+		return element.Value.(boundedLRUEntry[K, V]).value, true
+	}
+	var zero V
+	return zero, false
+}
+
 func (cache *BoundedLRU[K, V]) Delete(key K) bool {
 	cache.mu.Lock()
 	element, ok := cache.entries[key]

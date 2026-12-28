@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -34,7 +35,28 @@ import (
 const (
 	// vertexAPIVersion aligns with current public Vertex Generative AI API.
 	vertexAPIVersion = "v1"
+	// vertexImagenMaxResponseBytes bounds the single JSON response returned by Imagen.
+	vertexImagenMaxResponseBytes = 64 << 20
 )
+
+// vertexSSEUsageFilter filters non-terminal usageMetadata per Vertex stream while
+// preserving standard usageMetadata on trailing usage-only frames emitted after
+// a finish signal, even when upstream omits traceId.
+type vertexSSEUsageFilter struct {
+	emittedFinish bool
+}
+
+func (f *vertexSSEUsageFilter) filter(line []byte) []byte {
+	insp := helps.InspectGeminiZeroOutputPayload(line, false)
+	if insp.FinishReason != "" || insp.HasPromptBlock {
+		f.emittedFinish = true
+		return helps.FilterSSEUsageMetadata(line)
+	}
+	if f.emittedFinish && insp.HasUsageMetadata && !insp.HasVisibleOutput && !insp.HasThoughtOutput {
+		return line
+	}
+	return helps.FilterSSEUsageMetadata(line)
+}
 
 // isImagenModel checks if the model name is an Imagen image generation model.
 // Imagen models use the :predict action instead of :generateContent.
@@ -173,6 +195,41 @@ func convertToImagenRequest(payload []byte) ([]byte, error) {
 	return json.Marshal(imagenReq)
 }
 
+func (e *GeminiVertexExecutor) translateImagenRequest(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model string, stream bool) (body, original []byte, err error) {
+	from := opts.SourceFormat
+	to := sdktranslator.FromString("gemini")
+	translated, errTranslate := helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, model, req.Payload, stream, false)
+	if errTranslate != nil {
+		return nil, nil, errTranslate
+	}
+	body, err = convertToImagenRequest(translated)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	originalPayload := req.Payload
+	if len(opts.OriginalRequest) > 0 {
+		originalPayload = opts.OriginalRequest
+	}
+	translatedOriginal, errTranslate := helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, model, originalPayload, stream, false)
+	if errTranslate != nil {
+		return nil, nil, errTranslate
+	}
+	original, err = convertToImagenRequest(translatedOriginal)
+	return body, original, err
+}
+
+func readVertexImagenResponse(body io.Reader) ([]byte, error) {
+	data, errRead := io.ReadAll(io.LimitReader(body, vertexImagenMaxResponseBytes+1))
+	if errRead != nil {
+		return nil, errRead
+	}
+	if len(data) > vertexImagenMaxResponseBytes {
+		return nil, fmt.Errorf("vertex imagen: response exceeds %d bytes", vertexImagenMaxResponseBytes)
+	}
+	return data, nil
+}
+
 // GeminiVertexExecutor sends requests to Vertex AI Gemini endpoints using service account credentials.
 type GeminiVertexExecutor struct {
 	cfg *config.Config
@@ -241,6 +298,9 @@ func (e *GeminiVertexExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	if opts.Alt == "responses/compact" {
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImage(ctx, e.Identifier(), auth, req, opts, e.Execute)
+	}
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPI(ctx, auth, req, opts)
 	}
@@ -268,6 +328,9 @@ func (e *GeminiVertexExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.Alt == "responses/compact" {
 		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
+	}
+	if helps.IsOpenAIImageRequest(opts) {
+		return helps.ExecuteGeminiOpenAIImageStream(ctx, e.Identifier(), auth, req, opts, e.ExecuteStream)
 	}
 	if helps.ShouldExecuteVertexOpenAPIForRequest(e.cfg, auth, req.Model, opts) {
 		return e.executeOpenAPIStream(ctx, auth, req, opts)
@@ -414,23 +477,21 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
+	action := getVertexAction(baseModel, false)
+	if req.Metadata != nil {
+		if a, _ := req.Metadata["action"].(string); a == "countTokens" {
+			action = "countTokens"
+		}
+	}
 	var body []byte
 	var originalTranslated []byte
 	var doc *ojson.Doc
 
 	// Handle Imagen models with special request format
-	if isImagenModel(baseModel) {
-		imagenBody, errImagen := convertToImagenRequest(req.Payload)
-		if errImagen != nil {
-			return resp, errImagen
-		}
-		body = imagenBody
-		originalTranslated = append([]byte(nil), imagenBody...)
-		if len(opts.OriginalRequest) > 0 {
-			originalTranslated, errImagen = convertToImagenRequest(opts.OriginalRequest)
-			if errImagen != nil {
-				return resp, errImagen
-			}
+	if isImagenModel(baseModel) && action != "countTokens" {
+		body, originalTranslated, err = e.translateImagenRequest(ctx, req, opts, baseModel, false)
+		if err != nil {
+			return resp, err
 		}
 		doc = ojson.NewDoc(body)
 	} else {
@@ -443,29 +504,26 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 			originalPayloadSource = opts.OriginalRequest
 		}
 		originalPayload := originalPayloadSource
-		originalTranslated = helps.TranslateRequestWithCodexMultiAgentV2(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, false)
-		body, err = helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, false, false)
+		translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
+		originalTranslated = helps.TranslateRequestWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, false)
+		body, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, false, false)
 		if err != nil {
 			return resp, err
 		}
 
 		doc = ojson.NewDoc(body)
-		if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
+		if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
 			return resp, err
 		}
 
 		fixGeminiImageAspectRatioDoc(baseModel, doc)
 		helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-		internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
+		internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 	}
 
-	action := getVertexAction(baseModel, false)
-	if req.Metadata != nil {
-		if a, _ := req.Metadata["action"].(string); a == "countTokens" {
-			action = "countTokens"
-		}
+	if action != "countTokens" || !isImagenModel(baseModel) {
+		helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
 	}
-	helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
 	if action != "countTokens" {
 		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
 		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
@@ -473,26 +531,31 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
 	if !isImagenModel(baseModel) && antigravityUsesReasoningReplayCache(baseModel) {
+		var changedReplay bool
 		var errReplay error
-		replayScope, replayRequestPayload, _, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		replayScope, replayRequestPayload, changedReplay, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
 		if errReplay != nil {
 			return resp, errReplay
+		}
+		if changedReplay {
+			internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 		}
 	}
 	if !isImagenModel(baseModel) {
 		helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, opts.SourceFormat.String())
 	}
-	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location, baseModel, action)
+	effLocation := effectiveVertexLocation(location, baseModel)
+	baseURL := vertexBaseURL(effLocation)
+	endpointURL := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, effLocation, baseModel, action)
 	if opts.Alt != "" && action != "countTokens" {
-		url = url + fmt.Sprintf("?$alt=%s", opts.Alt)
+		endpointURL = endpointURL + "?$alt=" + url.QueryEscape(opts.Alt)
 	}
 	_ = doc.Delete("session_id")
 
 	helps.ApplyPayloadConfigWithRequestAndAuthDoc(e.cfg, baseModel, "gemini", opts.SourceFormat.String(), "", doc, originalTranslated, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers, auth)
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, "gemini")
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
 	if errNewReq != nil {
 		return resp, errNewReq
 	}
@@ -517,7 +580,7 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 		authType, authValue = auth.AccountInfo()
 	}
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
+		URL:       endpointURL,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
 		Body:      body,
@@ -549,7 +612,7 @@ func (e *GeminiVertexExecutor) executeWithServiceAccount(ctx context.Context, au
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, b); errClear != nil {
-			logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+			logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 		}
 		err = newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, b)
 		return resp, err
@@ -625,30 +688,44 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 		originalPayloadSource = opts.OriginalRequest
 	}
 	originalPayload := originalPayloadSource
-	originalTranslated := helps.TranslateRequestWithCodexMultiAgentV2(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, false)
-	body, err := helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, false, false)
-	if err != nil {
-		return resp, err
-	}
-
-	doc := ojson.NewDoc(body)
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
-		return resp, err
-	}
-
-	fixGeminiImageAspectRatioDoc(baseModel, doc)
-	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
-	requestPath := helps.PayloadRequestPath(opts)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
-
 	action := getVertexAction(baseModel, false)
 	if req.Metadata != nil {
 		if a, _ := req.Metadata["action"].(string); a == "countTokens" {
 			action = "countTokens"
 		}
 	}
-	helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
+	var body []byte
+	var originalTranslated []byte
+	var doc *ojson.Doc
+	if isImagenModel(baseModel) && action != "countTokens" {
+		body, originalTranslated, err = e.translateImagenRequest(ctx, req, opts, baseModel, false)
+		if err != nil {
+			return resp, err
+		}
+		doc = ojson.NewDoc(body)
+	} else {
+		translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
+		originalTranslated = helps.TranslateRequestWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, false)
+		body, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, false, false)
+		if err != nil {
+			return resp, err
+		}
+
+		doc = ojson.NewDoc(body)
+		if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
+			return resp, err
+		}
+
+		fixGeminiImageAspectRatioDoc(baseModel, doc)
+		helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+		sanitizeVertexThoughtSignaturesDocContext(ctx, baseURL, doc, "contents")
+	}
+	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
+	requestPath := helps.PayloadRequestPath(opts)
+
+	if action != "countTokens" || !isImagenModel(baseModel) {
+		helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
+	}
 	if action != "countTokens" {
 		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
 		helps.EnsureGeminiTrailingUserContentDoc(doc, "contents")
@@ -656,28 +733,34 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
 	if !isImagenModel(baseModel) && antigravityUsesReasoningReplayCache(baseModel) {
+		var changedReplay bool
 		var errReplay error
-		replayScope, replayRequestPayload, _, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		replayScope, replayRequestPayload, changedReplay, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
 		if errReplay != nil {
 			return resp, errReplay
 		}
+		if changedReplay && helps.IsGoogleVertexHost(baseURL) {
+			internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
+		}
 	}
-	helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
+	if !isImagenModel(baseModel) {
+		helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
+	}
 
 	// For API key auth, use simpler URL format without project/location.
 	// The helper honors base URLs that already encode "/publishers/..." so
 	// configurations like ".../v1/projects/P/locations/L/publishers/google/models"
 	// keep working without a duplicated "/v1" segment.
-	url := vertexAPIKeyModelsURL(baseURL, baseModel, action)
+	endpointURL := vertexAPIKeyModelsURL(baseURL, baseModel, action)
 	if opts.Alt != "" && action != "countTokens" {
-		url = url + fmt.Sprintf("?$alt=%s", opts.Alt)
+		endpointURL = endpointURL + "?$alt=" + url.QueryEscape(opts.Alt)
 	}
 	_ = doc.Delete("session_id")
 
 	helps.ApplyPayloadConfigWithRequestAndAuthDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth)
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, to.String())
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
 	if errNewReq != nil {
 		return resp, errNewReq
 	}
@@ -699,7 +782,7 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 		authType, authValue = auth.AccountInfo()
 	}
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
+		URL:       endpointURL,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
 		Body:      body,
@@ -731,7 +814,7 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, b); errClear != nil {
-			logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+			logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 		}
 		err = newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, b)
 		return resp, err
@@ -743,6 +826,9 @@ func (e *GeminiVertexExecutor) executeWithAPIKey(ctx context.Context, auth *clip
 		return resp, errRead
 	}
 	reporter.ObserveResponseModel(data)
+	if isImagenModel(baseModel) {
+		data = convertImagenToGeminiResponse(data, baseModel)
+	}
 	if blockMsg, blocked := geminiPromptBlockErrorMessage(data); blocked {
 		err = statusErr{code: http.StatusBadGateway, msg: blockMsg}
 		helps.RecordAPIResponseError(ctx, e.cfg, err)
@@ -796,44 +882,66 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 		originalPayloadSource = opts.OriginalRequest
 	}
 	originalPayload := originalPayloadSource
-	originalTranslated := helps.TranslateRequestWithCodexMultiAgentV2(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, true)
-	body, err := helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, true, false)
-	if err != nil {
-		return nil, err
-	}
+	var body []byte
+	var originalTranslated []byte
+	var doc *ojson.Doc
+	if isImagenModel(baseModel) {
+		body, originalTranslated, err = e.translateImagenRequest(ctx, req, opts, baseModel, true)
+		if err != nil {
+			return nil, err
+		}
+		doc = ojson.NewDoc(body)
+	} else {
+		translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
+		originalTranslated = helps.TranslateRequestWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, true)
+		body, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, true, false)
+		if err != nil {
+			return nil, err
+		}
 
-	doc := ojson.NewDoc(body)
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
-		return nil, err
-	}
+		doc = ojson.NewDoc(body)
+		if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
+			return nil, err
+		}
 
-	fixGeminiImageAspectRatioDoc(baseModel, doc)
+		fixGeminiImageAspectRatioDoc(baseModel, doc)
+		helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+		internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
+	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
 
 	action := getVertexAction(baseModel, true)
-	helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
-	helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
+	if !isImagenModel(baseModel) {
+		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
+		helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
+	}
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
 	if !isImagenModel(baseModel) && antigravityUsesReasoningReplayCache(baseModel) {
+		var changedReplay bool
 		var errReplay error
-		replayScope, replayRequestPayload, _, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		replayScope, replayRequestPayload, changedReplay, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
 		if errReplay != nil {
 			return nil, errReplay
 		}
+		if changedReplay {
+			internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
+		}
 	}
-	helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
-	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location, baseModel, action)
+	if !isImagenModel(baseModel) {
+		helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
+		helps.EnableVertexStreamingArgumentsDoc(doc, auth, responseFormat)
+	}
+	effLocation := effectiveVertexLocation(location, baseModel)
+	baseURL := vertexBaseURL(effLocation)
+	endpointURL := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, effLocation, baseModel, action)
 	// Imagen models don't support streaming, skip SSE params
 	if !isImagenModel(baseModel) {
 		if opts.Alt == "" {
-			url = url + "?alt=sse"
+			endpointURL = endpointURL + "?alt=sse"
 		} else {
-			url = url + fmt.Sprintf("?$alt=%s", opts.Alt)
+			endpointURL = endpointURL + "?$alt=" + url.QueryEscape(opts.Alt)
 		}
 	}
 	_ = doc.Delete("session_id")
@@ -841,7 +949,7 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 	helps.ApplyPayloadConfigWithRequestAndAuthDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth)
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, to.String())
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
 	if errNewReq != nil {
 		return nil, errNewReq
 	}
@@ -866,7 +974,7 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 		authType, authValue = auth.AccountInfo()
 	}
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
+		URL:       endpointURL,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
 		Body:      body,
@@ -896,7 +1004,7 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 			log.Errorf("vertex executor: close response body error: %v", errClose)
 		}
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, b); errClear != nil {
-			logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+			logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 		}
 		return nil, newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, b)
 	}
@@ -911,8 +1019,25 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 				log.Errorf("vertex executor: close response body error: %v", errClose)
 			}
 		}()
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, streamScannerBuffer)
+		var scanner *bufio.Scanner
+		var imagenLine []byte
+		if isImagenModel(baseModel) {
+			imagenData, errRead := readVertexImagenResponse(httpResp.Body)
+			helps.AppendAPIResponseChunk(ctx, e.cfg, imagenData)
+			if errRead != nil {
+				helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+				reporter.PublishFailure(ctx, errRead)
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: errRead}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			imagenLine = convertImagenToGeminiResponse(imagenData, baseModel)
+		} else {
+			scanner = bufio.NewScanner(httpResp.Body)
+			scanner.Buffer(nil, streamScannerBuffer)
+		}
 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
 		var streamUsage helps.StreamUsageBuffer
 		streamUsage.SetRequestPayload(body)
@@ -940,9 +1065,12 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 				replayCommitted = true
 			}
 		}
+		translateCtx := context.WithValue(ctx, "alt", opts.Alt)
 		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, &param)
+		var usageFilter vertexSSEUsageFilter
 		emitTranslatedLine := func(line []byte) bool {
-			lines := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, bytes.Clone(line), &param, claudeInputTokens)
+			filtered := usageFilter.filter(line)
+			lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, bytes.Clone(filtered), &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 				return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -990,51 +1118,97 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 				return emitTranslatedLine(line)
 			}
 		}
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			if replayAccumulator != nil {
-				replayAccumulator.ObserveSSELine(line)
+		sseJSON := helps.NewSSEJSONAssembler(streamScannerBuffer)
+		eofDrained := false
+		for {
+			var frames [][]byte
+			if isImagenModel(baseModel) {
+				if imagenLine == nil {
+					break
+				}
+				frames = [][]byte{imagenLine}
+				imagenLine = nil
+			} else if !eofDrained && scanner.Scan() {
+				line := scanner.Bytes()
+				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+				frames = sseJSON.PushFrames(line)
+			} else if !eofDrained && scanner.Err() == nil {
+				eofDrained = true
+				frames = sseJSON.Drain()
+			} else {
+				break
 			}
-			reporter.ObserveResponseModel(line)
-			rawPayload := helps.JSONPayload(line)
-			if len(rawPayload) > 0 && len(pendingFilterLine) > 0 {
-				flushed := pendingFilterLine
-				pendingFilterLine = nil
-				pendingFilterMsg = ""
-				if !guardAndEmitLine(flushed) {
+			for _, frame := range frames {
+				rawPayload := normalizeGeminiSSEFrame(frame)
+				if len(rawPayload) == 0 {
+					continue
+				}
+				frameLine := rawPayload
+				if !isImagenModel(baseModel) {
+					frameLine = append([]byte("data: "), rawPayload...)
+				}
+				if replayAccumulator != nil {
+					replayAccumulator.ObserveSSELine(frameLine)
+				}
+				reporter.ObserveResponseModel(frameLine)
+				if len(pendingFilterLine) > 0 && !ojson.ValidBytes(rawPayload) {
+					continue
+				}
+				if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(rawPayload); blocked {
+					pendingFilterLine = bytes.Clone(frameLine)
+					pendingFilterMsg = filterMsg
+					continue
+				}
+				if inBandErr, hasInBandErr := geminiInBandError(rawPayload); hasInBandErr {
+					streamUsage.ObserveGeminiStream(frameLine)
+					helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", inBandErr.code, helps.SummarizeErrorBody("application/json", rawPayload))
+					if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, inBandErr.code, rawPayload); errClear != nil {
+						logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
+					}
+					helps.RecordAPIResponseError(ctx, e.cfg, inBandErr)
+					if !streamUsage.PublishFailure(ctx, reporter, inBandErr) {
+						reporter.PublishFailure(ctx, inBandErr)
+					}
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: inBandErr}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
+					streamUsage.ObserveGeminiStream(frameLine)
+					blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
+					helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
+					if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
+						reporter.PublishFailure(ctx, blockErr)
+					}
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				if len(pendingFilterLine) > 0 {
+					flushed := pendingFilterLine
+					pendingFilterLine = nil
+					pendingFilterMsg = ""
+					if !sawFinishReason && geminiStreamHasFinishSignal(helps.JSONPayload(flushed)) {
+						sawFinishReason = true
+					}
+					if !guardAndEmitLine(flushed) {
+						return
+					}
+				}
+				streamUsage.ObserveGeminiStream(frameLine)
+				if !sawFinishReason && geminiStreamHasFinishSignal(rawPayload) {
+					sawFinishReason = true
+				}
+				if !guardAndEmitLine(frameLine) {
 					return
 				}
 			}
-			if !sawFinishReason && geminiStreamHasFinishSignal(rawPayload) {
-				sawFinishReason = true
-			}
-			streamUsage.ObserveGeminiStream(line)
-			if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
-				blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
-				helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
-				if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
-					reporter.PublishFailure(ctx, blockErr)
-				}
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
-				case <-ctx.Done():
-				}
-				return
-			}
-			if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(rawPayload); blocked {
-				pendingFilterLine = bytes.Clone(line)
-				pendingFilterMsg = filterMsg
-				continue
-			}
-			if len(rawPayload) == 0 {
-				continue
-			}
-			if !guardAndEmitLine(line) {
-				return
-			}
 		}
-		if pendingFilterMsg != "" && scanner.Err() == nil && !sawFinishReason {
+		if pendingFilterMsg != "" && (isImagenModel(baseModel) || scanner.Err() == nil) && !sawFinishReason {
 			filterErr := statusErr{code: http.StatusBadRequest, msg: pendingFilterMsg}
 			helps.RecordAPIResponseError(ctx, e.cfg, filterErr)
 			if !streamUsage.PublishFailure(ctx, reporter, filterErr) {
@@ -1046,14 +1220,14 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 			}
 			return
 		}
-		if len(pendingFilterLine) > 0 {
+		if (scanner == nil || scanner.Err() == nil) && len(pendingFilterLine) > 0 {
 			if !guardAndEmitLine(pendingFilterLine) {
 				return
 			}
 			pendingFilterLine = nil
 			pendingFilterMsg = ""
 		}
-		if scanner.Err() == nil && ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
+		if (isImagenModel(baseModel) || scanner.Err() == nil) && ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
 			_, action, finishReason := zeroOutputGuard.Finalize()
 			if action == helps.GeminiZeroOutputEmitErrorThenFail {
 				errFrame := zeroOutputGuard.AbnormalFrame()
@@ -1073,7 +1247,12 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 		if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
 			return
 		}
-		if errScan := scanner.Err(); errScan != nil {
+		if errScan := func() error {
+			if scanner == nil {
+				return nil
+			}
+			return scanner.Err()
+		}(); errScan != nil {
 			if terminalDelivered && errors.Is(errScan, context.Canceled) {
 				return
 			}
@@ -1122,7 +1301,7 @@ func (e *GeminiVertexExecutor) executeStreamWithServiceAccount(ctx context.Conte
 			}
 			return
 		}
-		lines := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, []byte("[DONE]"), &param, claudeInputTokens)
+		lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, []byte("[DONE]"), &param, claudeInputTokens)
 		helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 			return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -1161,44 +1340,65 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 		originalPayloadSource = opts.OriginalRequest
 	}
 	originalPayload := originalPayloadSource
-	originalTranslated := helps.TranslateRequestWithCodexMultiAgentV2(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, true)
-	body, err := helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, true, false)
-	if err != nil {
-		return nil, err
-	}
+	var body []byte
+	var originalTranslated []byte
+	var doc *ojson.Doc
+	if isImagenModel(baseModel) {
+		body, originalTranslated, err = e.translateImagenRequest(ctx, req, opts, baseModel, true)
+		if err != nil {
+			return nil, err
+		}
+		doc = ojson.NewDoc(body)
+	} else {
+		translateCtx := helps.WithPayloadRequestPath(ctx, helps.PayloadRequestPath(opts))
+		originalTranslated = helps.TranslateRequestWithCodexMultiAgentV2(translateCtx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, true)
+		body, err = helps.TranslateRequestReturningError(translateCtx, opts.Headers, e.cfg, from, to, baseModel, req.Payload, true, false)
+		if err != nil {
+			return nil, err
+		}
 
-	doc := ojson.NewDoc(body)
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
-		return nil, err
-	}
+		doc = ojson.NewDoc(body)
+		if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
+			return nil, err
+		}
 
-	fixGeminiImageAspectRatioDoc(baseModel, doc)
+		fixGeminiImageAspectRatioDoc(baseModel, doc)
+		helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+		sanitizeVertexThoughtSignaturesDocContext(ctx, baseURL, doc, "contents")
+	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
-	internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
 
 	action := getVertexAction(baseModel, true)
-	helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
-	helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
+	if !isImagenModel(baseModel) {
+		helps.DropGeminiTrailingThoughtOnlyContentDoc(doc, "contents")
+		helps.EnsureGeminiBoundaryUserContentDoc(doc, "contents")
+	}
 	replayScope := antigravityReasoningReplayScope{}
 	var replayRequestPayload []byte
 	if !isImagenModel(baseModel) && antigravityUsesReasoningReplayCache(baseModel) {
+		var changedReplay bool
 		var errReplay error
-		replayScope, replayRequestPayload, _, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		replayScope, replayRequestPayload, changedReplay, errReplay = prepareGeminiTopLevelReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
 		if errReplay != nil {
 			return nil, errReplay
 		}
+		if changedReplay && helps.IsGoogleVertexHost(baseURL) {
+			internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
+		}
 	}
-	helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
+	if !isImagenModel(baseModel) {
+		helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
+		helps.EnableVertexStreamingArgumentsDoc(doc, auth, responseFormat)
+	}
 	// For API key auth, use simpler URL format without project/location
-	url := vertexAPIKeyModelsURL(baseURL, baseModel, action)
+	endpointURL := vertexAPIKeyModelsURL(baseURL, baseModel, action)
 	// Imagen models don't support streaming, skip SSE params
 	if !isImagenModel(baseModel) {
 		if opts.Alt == "" {
-			url = url + "?alt=sse"
+			endpointURL = endpointURL + "?alt=sse"
 		} else {
-			url = url + fmt.Sprintf("?$alt=%s", opts.Alt)
+			endpointURL = endpointURL + "?$alt=" + url.QueryEscape(opts.Alt)
 		}
 	}
 	_ = doc.Delete("session_id")
@@ -1206,7 +1406,7 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 	helps.ApplyPayloadConfigWithRequestAndAuthDoc(e.cfg, baseModel, to.String(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers, auth)
 	body = doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(body, to.String())
-	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	httpReq, errNewReq := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewReader(body))
 	if errNewReq != nil {
 		return nil, errNewReq
 	}
@@ -1228,7 +1428,7 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 		authType, authValue = auth.AccountInfo()
 	}
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
-		URL:       url,
+		URL:       endpointURL,
 		Method:    http.MethodPost,
 		Headers:   httpReq.Header.Clone(),
 		Body:      body,
@@ -1258,7 +1458,7 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 			log.Errorf("vertex executor: close response body error: %v", errClose)
 		}
 		if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, httpResp.StatusCode, b); errClear != nil {
-			logAntigravityReasoningReplayDegraded(replayScope, "invalidate", errClear)
+			logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
 		}
 		return nil, newGeminiStatusErr(httpResp.StatusCode, httpResp.Header, b)
 	}
@@ -1273,8 +1473,25 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 				log.Errorf("vertex executor: close response body error: %v", errClose)
 			}
 		}()
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, streamScannerBuffer)
+		var scanner *bufio.Scanner
+		var imagenLine []byte
+		if isImagenModel(baseModel) {
+			imagenData, errRead := readVertexImagenResponse(httpResp.Body)
+			helps.AppendAPIResponseChunk(ctx, e.cfg, imagenData)
+			if errRead != nil {
+				helps.RecordAPIResponseError(ctx, e.cfg, errRead)
+				reporter.PublishFailure(ctx, errRead)
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Err: errRead}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			imagenLine = convertImagenToGeminiResponse(imagenData, baseModel)
+		} else {
+			scanner = bufio.NewScanner(httpResp.Body)
+			scanner.Buffer(nil, streamScannerBuffer)
+		}
 		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
 		var streamUsage helps.StreamUsageBuffer
 		streamUsage.SetRequestPayload(body)
@@ -1302,9 +1519,12 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 				replayCommitted = true
 			}
 		}
+		translateCtx := context.WithValue(ctx, "alt", opts.Alt)
 		helps.InitializeApplyPatchStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, &param)
+		var usageFilter vertexSSEUsageFilter
 		emitTranslatedLine := func(line []byte) bool {
-			lines := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, bytes.Clone(line), &param, claudeInputTokens)
+			filtered := usageFilter.filter(line)
+			lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, bytes.Clone(filtered), &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 			helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 				return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -1352,51 +1572,97 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 				return emitTranslatedLine(line)
 			}
 		}
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			if replayAccumulator != nil {
-				replayAccumulator.ObserveSSELine(line)
+		sseJSON := helps.NewSSEJSONAssembler(streamScannerBuffer)
+		eofDrained := false
+		for {
+			var frames [][]byte
+			if isImagenModel(baseModel) {
+				if imagenLine == nil {
+					break
+				}
+				frames = [][]byte{imagenLine}
+				imagenLine = nil
+			} else if !eofDrained && scanner.Scan() {
+				line := scanner.Bytes()
+				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
+				frames = sseJSON.PushFrames(line)
+			} else if !eofDrained && scanner.Err() == nil {
+				eofDrained = true
+				frames = sseJSON.Drain()
+			} else {
+				break
 			}
-			reporter.ObserveResponseModel(line)
-			rawPayload := helps.JSONPayload(line)
-			if len(rawPayload) > 0 && len(pendingFilterLine) > 0 {
-				flushed := pendingFilterLine
-				pendingFilterLine = nil
-				pendingFilterMsg = ""
-				if !guardAndEmitLine(flushed) {
+			for _, frame := range frames {
+				rawPayload := normalizeGeminiSSEFrame(frame)
+				if len(rawPayload) == 0 {
+					continue
+				}
+				frameLine := rawPayload
+				if !isImagenModel(baseModel) {
+					frameLine = append([]byte("data: "), rawPayload...)
+				}
+				if replayAccumulator != nil {
+					replayAccumulator.ObserveSSELine(frameLine)
+				}
+				reporter.ObserveResponseModel(frameLine)
+				if len(pendingFilterLine) > 0 && !ojson.ValidBytes(rawPayload) {
+					continue
+				}
+				if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(rawPayload); blocked {
+					pendingFilterLine = bytes.Clone(frameLine)
+					pendingFilterMsg = filterMsg
+					continue
+				}
+				if inBandErr, hasInBandErr := geminiInBandError(rawPayload); hasInBandErr {
+					streamUsage.ObserveGeminiStream(frameLine)
+					helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", inBandErr.code, helps.SummarizeErrorBody("application/json", rawPayload))
+					if errClear := clearAntigravityReasoningReplayOnInvalidSignature(ctx, replayScope, inBandErr.code, rawPayload); errClear != nil {
+						logAntigravityReasoningReplayDegraded(ctx, replayScope, "invalidate", errClear)
+					}
+					helps.RecordAPIResponseError(ctx, e.cfg, inBandErr)
+					if !streamUsage.PublishFailure(ctx, reporter, inBandErr) {
+						reporter.PublishFailure(ctx, inBandErr)
+					}
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: inBandErr}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
+					streamUsage.ObserveGeminiStream(frameLine)
+					blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
+					helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
+					if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
+						reporter.PublishFailure(ctx, blockErr)
+					}
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
+					case <-ctx.Done():
+					}
+					return
+				}
+				if len(pendingFilterLine) > 0 {
+					flushed := pendingFilterLine
+					pendingFilterLine = nil
+					pendingFilterMsg = ""
+					if !sawFinishReason && geminiStreamHasFinishSignal(helps.JSONPayload(flushed)) {
+						sawFinishReason = true
+					}
+					if !guardAndEmitLine(flushed) {
+						return
+					}
+				}
+				streamUsage.ObserveGeminiStream(frameLine)
+				if !sawFinishReason && geminiStreamHasFinishSignal(rawPayload) {
+					sawFinishReason = true
+				}
+				if !guardAndEmitLine(frameLine) {
 					return
 				}
 			}
-			if !sawFinishReason && geminiStreamHasFinishSignal(rawPayload) {
-				sawFinishReason = true
-			}
-			streamUsage.ObserveGeminiStream(line)
-			if blockMsg, blocked := geminiPromptBlockErrorMessage(rawPayload); blocked {
-				blockErr := statusErr{code: http.StatusBadGateway, msg: blockMsg}
-				helps.RecordAPIResponseError(ctx, e.cfg, blockErr)
-				if !streamUsage.PublishFailure(ctx, reporter, blockErr) {
-					reporter.PublishFailure(ctx, blockErr)
-				}
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: blockErr}:
-				case <-ctx.Done():
-				}
-				return
-			}
-			if filterMsg, blocked := clienterror.GeminiFilterBlockMessage(rawPayload); blocked {
-				pendingFilterLine = bytes.Clone(line)
-				pendingFilterMsg = filterMsg
-				continue
-			}
-			if len(rawPayload) == 0 {
-				continue
-			}
-			if !guardAndEmitLine(line) {
-				return
-			}
 		}
-		if pendingFilterMsg != "" && scanner.Err() == nil && !sawFinishReason {
+		if pendingFilterMsg != "" && (isImagenModel(baseModel) || scanner.Err() == nil) && !sawFinishReason {
 			filterErr := statusErr{code: http.StatusBadRequest, msg: pendingFilterMsg}
 			helps.RecordAPIResponseError(ctx, e.cfg, filterErr)
 			if !streamUsage.PublishFailure(ctx, reporter, filterErr) {
@@ -1408,14 +1674,14 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 			}
 			return
 		}
-		if len(pendingFilterLine) > 0 {
+		if (scanner == nil || scanner.Err() == nil) && len(pendingFilterLine) > 0 {
 			if !guardAndEmitLine(pendingFilterLine) {
 				return
 			}
 			pendingFilterLine = nil
 			pendingFilterMsg = ""
 		}
-		if scanner.Err() == nil && ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
+		if (isImagenModel(baseModel) || scanner.Err() == nil) && ctx.Err() == nil && zeroOutputGuard.HasAbnormalFinish() {
 			_, action, finishReason := zeroOutputGuard.Finalize()
 			if action == helps.GeminiZeroOutputEmitErrorThenFail {
 				errFrame := zeroOutputGuard.AbnormalFrame()
@@ -1435,7 +1701,12 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 		if helps.StopTranslatedClaudeStream(ctx, &streamErr, reporter, &streamUsage, out) {
 			return
 		}
-		if errScan := scanner.Err(); errScan != nil {
+		if errScan := func() error {
+			if scanner == nil {
+				return nil
+			}
+			return scanner.Err()
+		}(); errScan != nil {
 			if terminalDelivered && errors.Is(errScan, context.Canceled) {
 				return
 			}
@@ -1484,7 +1755,7 @@ func (e *GeminiVertexExecutor) executeStreamWithAPIKey(ctx context.Context, auth
 			}
 			return
 		}
-		lines := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, []byte("[DONE]"), &param, claudeInputTokens)
+		lines := helps.TranslateStreamWithClaudeInputTokens(translateCtx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), body, []byte("[DONE]"), &param, claudeInputTokens)
 		helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
 		helps.CaptureTranslatedClaudeStreamError(responseFormat, lines, &streamErr, func(msg string) error {
 			return newGeminiTranslatedClaudeErrorStatusErr(msg)
@@ -1525,7 +1796,7 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(ctx context.Context
 	}
 
 	doc := ojson.NewDoc(translatedReq)
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 
@@ -1535,17 +1806,22 @@ func (e *GeminiVertexExecutor) countTokensWithServiceAccount(ctx context.Context
 	_ = doc.Delete("tools")
 	_ = doc.Delete("generationConfig")
 	_ = doc.Delete("safetySettings")
-	internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
+	internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 	helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
 	if !isImagenModel(baseModel) && antigravityUsesReasoningReplayCache(baseModel) {
-		if _, errReplay := prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc); errReplay != nil {
+		changedReplay, errReplay := prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		if errReplay != nil {
 			return cliproxyexecutor.Response{}, errReplay
+		}
+		if changedReplay {
+			internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 		}
 	}
 	helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
 
-	baseURL := vertexBaseURL(location)
-	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, location, baseModel, "countTokens")
+	effLocation := effectiveVertexLocation(location, baseModel)
+	baseURL := vertexBaseURL(effLocation)
+	url := fmt.Sprintf("%s/%s/projects/%s/locations/%s/publishers/google/models/%s:%s", baseURL, vertexAPIVersion, projectID, effLocation, baseModel, "countTokens")
 
 	helps.NewPayloadFinalizerWithoutServiceTier(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth).FinalizeDoc(doc)
 	translatedReq = doc.Bytes()
@@ -1637,7 +1913,7 @@ func (e *GeminiVertexExecutor) countTokensWithAPIKey(ctx context.Context, auth *
 	}
 
 	doc := ojson.NewDoc(translatedReq)
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
+	if err = helps.ApplyRequestThinkingDocContext(ctx, doc, req, opts, from.String(), to.String(), e.Identifier()); err != nil {
 		return cliproxyexecutor.Response{}, err
 	}
 
@@ -1647,11 +1923,15 @@ func (e *GeminiVertexExecutor) countTokensWithAPIKey(ctx context.Context, auth *
 	_ = doc.Delete("tools")
 	_ = doc.Delete("generationConfig")
 	_ = doc.Delete("safetySettings")
-	internalsignature.SanitizeGeminiRequestThoughtSignaturesDoc(doc, "contents")
+	sanitizeVertexThoughtSignaturesDocContext(ctx, baseURL, doc, "contents")
 	helps.EnsureGeminiLeadingUserContentDoc(doc, "contents")
 	if !isImagenModel(baseModel) && antigravityUsesReasoningReplayCache(baseModel) {
-		if _, errReplay := prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc); errReplay != nil {
+		changedReplay, errReplay := prepareGeminiTopLevelCountTokensReasoningReplayPayloadDoc(ctx, baseModel, req, opts, doc)
+		if errReplay != nil {
 			return cliproxyexecutor.Response{}, errReplay
+		}
+		if changedReplay && helps.IsGoogleVertexHost(baseURL) {
+			internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, "contents")
 		}
 	}
 	helps.StripVertexOpenAIResponsesToolCallIDsDoc(doc, from.String())
@@ -1785,6 +2065,21 @@ func vertexAPICreds(a *cliproxyauth.Auth) (apiKey, baseURL string) {
 	return
 }
 
+// vertexRequiresGlobalLocation reports whether model is only served on Vertex AI's
+// global endpoint (locations/global) and returns 404 on regional endpoints.
+func vertexRequiresGlobalLocation(model string) bool {
+	norm := strings.ToLower(strings.TrimSpace(model))
+	norm = strings.TrimPrefix(norm, "models/")
+	return norm == "gemini-nano-banana-3"
+}
+
+func effectiveVertexLocation(location, model string) string {
+	if vertexRequiresGlobalLocation(model) {
+		return "global"
+	}
+	return location
+}
+
 // vertexAPIKeyModelsURL builds the API-key models endpoint URL.
 //
 // The configured base URL is treated as a full resource prefix when it
@@ -1799,6 +2094,8 @@ func vertexAPIKeyModelsURL(baseURL, model, action string) string {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
 		base = "https://aiplatform.googleapis.com"
+	} else if vertexRequiresGlobalLocation(model) {
+		base = strings.TrimRight(helps.RewriteVertexLocationURL(base, "global"), "/")
 	}
 	if strings.Contains(base, "/publishers/") {
 		return fmt.Sprintf("%s/%s:%s", base, model, action)
@@ -1809,28 +2106,10 @@ func vertexAPIKeyModelsURL(baseURL, model, action string) string {
 	return fmt.Sprintf("%s/publishers/google/models/%s:%s", base, model, action)
 }
 
-// vertexAPIVersionSuffix reports whether the trimmed base URL already ends
-// with a Google API version segment like "/v1" or "/v1beta1".
+// vertexAPIVersionSuffix reports whether the trimmed base URL's path already
+// ends with a Google API version segment like "/v1" or "/v1beta1".
 func vertexAPIVersionSuffix(base string) bool {
-	if base == "" {
-		return false
-	}
-	seg := base[strings.LastIndexByte(base, '/')+1:]
-	if len(seg) < 2 || seg[0] != 'v' {
-		return false
-	}
-	hasDigit := false
-	for i := 1; i < len(seg); i++ {
-		c := seg[i]
-		switch {
-		case c >= '0' && c <= '9':
-			hasDigit = true
-		case c == '_' || c == '-' || (c >= 'a' && c <= 'z'):
-		default:
-			return false
-		}
-	}
-	return hasDigit
+	return helps.VertexAPIVersionSuffix(base)
 }
 
 func vertexBaseURL(location string) string {
@@ -1869,6 +2148,21 @@ func (e *GeminiVertexExecutor) resolveVertexConfig(auth *cliproxyauth.Auth) *con
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.
 func (e *GeminiVertexExecutor) SupportsApplyPatch() bool { return e != nil }
+
+func sanitizeVertexThoughtSignaturesDocContext(ctx context.Context, baseURL string, doc *ojson.Doc, contentsPath string) {
+	if helps.IsGoogleVertexHost(baseURL) {
+		internalsignature.SanitizeVertexGeminiRequestThoughtSignaturesDocContext(ctx, doc, contentsPath)
+		return
+	}
+	internalsignature.SanitizeGeminiRequestThoughtSignaturesDocContext(ctx, doc, contentsPath)
+}
+
+func sanitizeVertexInteractionsUnsupportedInputIDsDoc(baseURL string, doc *ojson.Doc) bool {
+	if helps.IsGoogleVertexHost(baseURL) {
+		return helps.SanitizeVertexGeminiInteractionsUnsupportedInputIDsDoc(doc)
+	}
+	return helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, true)
+}
 
 func shouldExecuteVertexInteractions(auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
 	return opts.SourceFormat == sdktranslator.FormatInteractions && isNativeVertexInteractionsAuth(auth)
@@ -1926,13 +2220,12 @@ func (e *GeminiVertexExecutor) executeInteractions(ctx context.Context, auth *cl
 	if doc.Get("model").Exists() && targetName != "" {
 		helps.SetStringIfDifferentDoc(doc, "model", targetName)
 	}
-	if errThinking := helps.ApplyGeminiInteractionsThinkingDoc(doc, req, opts); errThinking != nil {
+	if errThinking := helps.ApplyGeminiInteractionsThinkingDocContext(ctx, doc, req, opts); errThinking != nil {
 		return resp, errThinking
 	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 	fromProtocol := opts.SourceFormat.String()
-	helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, true)
 
 	apiKey, baseURL := vertexAPICreds(auth)
 	var projectID string
@@ -1951,6 +2244,9 @@ func (e *GeminiVertexExecutor) executeInteractions(ctx context.Context, auth *cl
 			projectID = pid
 		}
 	}
+
+	sanitizeVertexInteractionsUnsupportedInputIDsDoc(baseURL, doc)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
 
 	url := vertexInteractionsURL(baseURL, projectID, false)
 
@@ -2055,14 +2351,12 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 	if doc.Get("model").Exists() && targetName != "" {
 		helps.SetStringIfDifferentDoc(doc, "model", targetName)
 	}
-	if errThinking := helps.ApplyGeminiInteractionsThinkingDoc(doc, req, opts); errThinking != nil {
+	if errThinking := helps.ApplyGeminiInteractionsThinkingDocContext(ctx, doc, req, opts); errThinking != nil {
 		return nil, errThinking
 	}
 	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
 	requestPath := helps.PayloadRequestPath(opts)
 	fromProtocol := opts.SourceFormat.String()
-	helps.SanitizeGeminiInteractionsUnsupportedInputIDsDoc(doc, true)
-	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 
 	apiKey, baseURL := vertexAPICreds(auth)
 	var projectID string
@@ -2081,6 +2375,10 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 			projectID = pid
 		}
 	}
+
+	sanitizeVertexInteractionsUnsupportedInputIDsDoc(baseURL, doc)
+	helps.SanitizeGeminiInteractionsToolSchemasDoc(doc)
+	helps.SetBoolIfDifferentDoc(doc, "stream", true)
 
 	url := vertexInteractionsURL(baseURL, projectID, true)
 
@@ -2167,6 +2465,7 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 		}()
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, helps.StreamScannerBuffer)
+		scanner.Split(helps.ScanInteractionsSSELines)
 		originalRequest := opts.OriginalRequest
 		if len(originalRequest) == 0 {
 			originalRequest = req.Payload
@@ -2222,11 +2521,19 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 			return true
 		}
 		for scanner.Scan() {
-			line := scanner.Bytes()
+			rawLine := scanner.Bytes()
+			hasNewline := len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\n'
+			line := rawLine
+			if hasNewline {
+				line = line[:len(line)-1]
+			}
+			if len(line) > 0 && line[len(line)-1] == '\r' {
+				line = line[:len(line)-1]
+			}
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) == 0 {
-				if !emitFrame() {
+				if hasNewline && !emitFrame() {
 					return
 				}
 				continue
@@ -2236,14 +2543,19 @@ func (e *GeminiVertexExecutor) executeInteractionsStream(ctx context.Context, au
 			}
 			frame = append(frame, line...)
 		}
-		if !emitFrame() {
-			return
+		errScan := scanner.Err()
+		if errScan != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
+		}
+		if errScan == nil && ctx.Err() == nil {
+			if !emitFrame() {
+				return
+			}
 		}
 		if helps.EndApplyPatchStream(ctx, param, reporter, out, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}) {
 			return
 		}
-		if errScan := scanner.Err(); errScan != nil {
-			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
+		if errScan != nil {
 			reporter.PublishFailure(ctx, errScan)
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
