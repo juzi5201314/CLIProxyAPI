@@ -32,3 +32,17 @@ make web      # 构建前端 (pnpm -C web install && pnpm -C web build)
 make build    # 构建前端并编译服务端二进制
 make test     # 运行测试
 ```
+
+## Q&A
+
+### 客户端已经选了模型，为什么上传视频还会报 `Model name not specified`？
+
+上传文件（`POST /v1/files`）和发起推理（`POST /v1/responses`）是两次独立请求。标准 Files API 的上传表单不含 `model`，而 CPA 在上传时就要选择上游凭据，无法提前知道后续推理要用哪个模型。
+
+如果需要按模型选择上游，请让客户端在**上传请求**中带上当前选中的模型名，例如：
+
+```http
+X-CPA-Files-Model: gpt-6.3-astra
+```
+
+这个请求头是可选的。不传时，CPA 不按模型筛选凭据，可能选到要求提供模型名的上游，导致上传返回 HTTP 400。详见 [Files 路由规则](docs/openai-files.md#routing-and-lifetime)。
