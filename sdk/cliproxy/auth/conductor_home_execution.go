@@ -32,8 +32,9 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 	if countTokens {
 		waitSession = nil
 	}
+	currentCredentialRetryActive := false
 	for {
-		if !countTokens && m.continuityDeadlineExceeded(continuitySession) {
+		if !countTokens && !currentCredentialRetryActive && m.continuityDeadlineExceeded(continuitySession) {
 			continuitySession.budgetExhausted = true
 			continuitySession.terminated = true
 			continuitySession.terminalErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
@@ -48,6 +49,15 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 		if errExecute == nil {
 			return response, nil
 		}
+		if retryOpts, retrying, errWait := m.retryCurrentCredential(ctx, opts, errExecute); retrying {
+			if errWait != nil {
+				return cliproxyexecutor.Response{}, errWait
+			}
+			opts = retryOpts
+			currentCredentialRetryActive = true
+			continue
+		}
+		currentCredentialRetryActive = false
 		upstreamAttempted := hasUpstreamExecutionAttempt(errExecute)
 		if upstreamAttempted {
 			preferredUpstreamErr = errExecute
@@ -365,7 +375,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			if isCredentialScopedError(errExecute) {
 				result.CredentialScope = true
 			}
-			action, okAction := matchRequestScopedErrorAction(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
+			action, retryInterval, okAction := matchRequestScopedErrorActionWithRetry(preparedAuth, errExecute, m.requestScopedErrorConfig(execCtx))
 			applyRequestScopedActionToResult(action, okAction, &result)
 			m.reportHomeResult(execCtx, result, preparedAuth)
 			roundTiming.Observe(errExecute)
@@ -378,6 +388,13 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 					releaseAttempt()
 					selection.End("request_stopped")
 					return cliproxyexecutor.Response{}, wrapRequestStopError(errExecute)
+				}
+				if action == RequestScopedActionRetryCurrent {
+					releaseAttempt()
+					if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "request_scoped_retry"); errEnd != nil {
+						return cliproxyexecutor.Response{}, errEnd
+					}
+					return cliproxyexecutor.Response{}, wrapRequestScopedCurrentRetryError(errExecute, preparedAuth.ID, retryInterval)
 				}
 				if result.CredentialScope {
 					break

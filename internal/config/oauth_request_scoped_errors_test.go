@@ -80,10 +80,11 @@ func TestSanitizeOAuthRequestScopedErrors(t *testing.T) {
 		OAuthRequestScopedErrors: map[string][]RequestScopedErrorRule{
 			" Vertex ": {
 				{
-					Status:      400,
-					Match:       []string{"  context_length  ", ""},
-					MatchRegexr: []string{"  ^error.*  ", ""},
-					Action:      " STOP ",
+					Status:               400,
+					Match:                []string{"  context_length  ", ""},
+					MatchRegexr:          []string{"  ^error.*  ", ""},
+					Action:               " RETRY-CURRENT ",
+					RetryIntervalSeconds: 7,
 				},
 				{
 					Status: 0, // invalid status
@@ -108,7 +109,7 @@ func TestSanitizeOAuthRequestScopedErrors(t *testing.T) {
 	if len(rules) != 1 {
 		t.Fatalf("expected 1 rule for vertex, got %d", len(rules))
 	}
-	if rules[0].Status != 400 || rules[0].Action != "stop" {
+	if rules[0].Status != 400 || rules[0].Action != "retry-current" || rules[0].RetryIntervalSeconds != 7 {
 		t.Errorf("unexpected sanitized rule: %+v", rules[0])
 	}
 	if len(rules[0].Match) != 1 || rules[0].Match[0] != "context_length" {

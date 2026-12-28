@@ -50,8 +50,8 @@ claude-api-key:
       - status: 400
         match:
           - "prompt is too long"
-        action: stop
-
+        action: retry-current
+        retry-interval-seconds: 7
 openai-compatibility:
   - name: test-openai-compat
     base-url: https://api.openai.compat/v1
@@ -109,7 +109,7 @@ openai-compatibility:
 		t.Fatalf("claude[0].request-scoped-errors len = %d, want 1", len(cfg.ClaudeKey[0].RequestScopedErrors))
 	}
 	claudeRule := cfg.ClaudeKey[0].RequestScopedErrors[0]
-	if claudeRule.Status != 400 || claudeRule.Action != "stop" {
+	if claudeRule.Status != 400 || claudeRule.Action != "retry-current" || claudeRule.RetryIntervalSeconds != 7 {
 		t.Fatalf("unexpected claude rule: %+v", claudeRule)
 	}
 

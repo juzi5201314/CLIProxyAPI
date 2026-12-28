@@ -17,6 +17,7 @@ type mockCustomErrorExecutor struct {
 	identifier string
 	executeFn  func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
 	countFn    func(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error)
+	streamFn   func(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error)
 }
 
 func (e *mockCustomErrorExecutor) Identifier() string {
@@ -34,6 +35,9 @@ func (e *mockCustomErrorExecutor) Execute(ctx context.Context, auth *Auth, req c
 }
 
 func (e *mockCustomErrorExecutor) ExecuteStream(ctx context.Context, auth *Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	if e.streamFn != nil {
+		return e.streamFn(ctx, auth, req, opts)
+	}
 	return nil, errors.New("not implemented")
 }
 

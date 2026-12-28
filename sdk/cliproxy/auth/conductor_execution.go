@@ -284,6 +284,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	var terminalRoundRejectedByScheduler bool
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	continuitySession := ensureContinuitySession(ctx, &opts)
+	currentCredentialRetryActive := false
 	if continuitySession.terminated {
 		termErr := continuitySession.terminalErr
 		if termErr == nil {
@@ -292,7 +293,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 		return cliproxyexecutor.Response{}, markContinuityTerminatedError(termErr)
 	}
 	for attempt := 0; ; attempt++ {
-		if m.continuityDeadlineExceeded(continuitySession) {
+		if !currentCredentialRetryActive && m.continuityDeadlineExceeded(continuitySession) {
 			continuitySession.budgetExhausted = true
 			continuitySession.terminated = true
 			break
@@ -307,6 +308,16 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			continuitySession.priorAttemptSeen = true
 			return resp, nil
 		}
+		if retryOpts, retrying, errWait := m.retryCurrentCredential(ctx, opts, errExec); retrying {
+			if errWait != nil {
+				return cliproxyexecutor.Response{}, errWait
+			}
+			opts = retryOpts
+			currentCredentialRetryActive = true
+			attempt--
+			continue
+		}
+		currentCredentialRetryActive = false
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
@@ -449,6 +460,14 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 		if errExec == nil {
 			return resp, nil
 		}
+		if retryOpts, retrying, errWait := m.retryCurrentCredential(ctx, opts, errExec); retrying {
+			if errWait != nil {
+				return cliproxyexecutor.Response{}, errWait
+			}
+			opts = retryOpts
+			attempt--
+			continue
+		}
 		if isRequestTerminatedError(errExec) || isRequestStopError(errExec) {
 			return cliproxyexecutor.Response{}, unwrapExecutionBoundaryError(errExec)
 		}
@@ -524,6 +543,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	homeRetryLimit := -1
 	retryModel := authSelectionModelFromOptions(opts, req.Model)
 	continuitySession := ensureContinuitySession(ctx, &opts)
+	currentCredentialRetryActive := false
 	if continuitySession.terminated {
 		termErr := continuitySession.terminalErr
 		if termErr == nil {
@@ -544,7 +564,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	retryRoundPending := false
 	retryRoundWaited := false
 	for {
-		if m.continuityDeadlineExceeded(continuitySession) {
+		if !currentCredentialRetryActive && m.continuityDeadlineExceeded(continuitySession) {
 			continuitySession.budgetExhausted = true
 			continuitySession.terminated = true
 			break
@@ -561,6 +581,15 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 			continuitySession.priorAttemptSeen = true
 			return result, nil
 		}
+		if retryOpts, retrying, errWait := m.retryCurrentCredential(ctx, opts, errStream); retrying {
+			if errWait != nil {
+				return nil, errWait
+			}
+			opts = retryOpts
+			currentCredentialRetryActive = true
+			continue
+		}
+		currentCredentialRetryActive = false
 		if !m.HomeEnabled() {
 			observeSelectionCooldownDeadline(&selectionCooldownDeadline, errStream, time.Now())
 		}
@@ -1081,7 +1110,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					if isCredentialScopedError(errExec) {
 						result.CredentialScope = true
 					}
-					action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
+					action, retryInterval, okAction := matchRequestScopedErrorActionWithRetry(auth, errExec, m.requestScopedErrorConfig(execCtx))
 					applyRequestScopedActionToResult(action, okAction, &result)
 					if isResponsesCompactAvailabilityNeutralError(execOpts, errExec, result.Error) {
 						m.recordAvailabilityNeutralResult(execCtx, result)
@@ -1093,6 +1122,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					if okAction {
 						if isRequestScopedStop(action, okAction) {
 							return cliproxyexecutor.Response{}, true, wrapRequestStopError(errExec)
+						}
+						if action == RequestScopedActionRetryCurrent {
+							return cliproxyexecutor.Response{}, true, wrapRequestScopedCurrentRetryError(errExec, auth.ID, retryInterval)
 						}
 						authErr = errExec
 						if result.CredentialScope {
@@ -1311,7 +1343,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					if ra := retryAfterFromError(errExec); ra != nil {
 						result.RetryAfter = ra
 					}
-					action, okAction := matchRequestScopedErrorAction(auth, errExec, m.requestScopedErrorConfig(execCtx))
+					action, retryInterval, okAction := matchRequestScopedErrorActionWithRetry(auth, errExec, m.requestScopedErrorConfig(execCtx))
 					applyRequestScopedActionToResult(action, okAction, &result)
 					// Some Anthropic-compatible upstreams and plugin executors do not
 					// implement count_tokens and return a generic endpoint 404 or an
@@ -1331,6 +1363,9 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					if okAction {
 						if isRequestScopedStop(action, okAction) {
 							return cliproxyexecutor.Response{}, true, wrapRequestStopError(errExec)
+						}
+						if action == RequestScopedActionRetryCurrent {
+							return cliproxyexecutor.Response{}, true, wrapRequestScopedCurrentRetryError(errExec, auth.ID, retryInterval)
 						}
 						authErr = errExec
 						if result.CredentialScope {
@@ -1695,7 +1730,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				if hasUpstreamExecutionAttempt(errStream) {
 					upstreamErr = errStream
 				}
-				action, okAction := matchRequestScopedErrorAction(auth, errStream, m.requestScopedErrorConfig(execCtx))
+				action, retryInterval, okAction := matchRequestScopedErrorActionWithRetry(auth, errStream, m.requestScopedErrorConfig(execCtx))
 				stoppedByRule := isRequestStopError(errStream) || isRequestScopedStop(action, okAction)
 				if stoppedByRule || (!okAction && (isRequestInvalidError(errStream) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream))) {
 					// Only redispatch needs a release acknowledgement. Preserve the final
@@ -1708,6 +1743,15 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 						return nil, true, wrapRequestStopError(errStream)
 					}
 					return nil, true, errStream
+				}
+				if okAction && action == RequestScopedActionRetryCurrent {
+					if selection != nil {
+						releaseAttempt()
+						if errEnd := m.endHomeSelectionBeforeRedispatch(ctx, selection, "request_scoped_retry"); errEnd != nil {
+							return nil, true, errEnd
+						}
+					}
+					return nil, true, wrapRequestScopedCurrentRetryError(errStream, auth.ID, retryInterval)
 				}
 				if selection != nil {
 					excludeAuth := shouldExcludeHomeAuthAfterStreamError(execCtx, auth, errStream)

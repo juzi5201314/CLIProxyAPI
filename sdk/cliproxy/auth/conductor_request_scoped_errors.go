@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/regexp"
@@ -43,6 +44,8 @@ const (
 	RequestScopedActionStopAndCooldown     = "stop-and-cooldown"
 	RequestScopedActionContinue            = "continue"
 	RequestScopedActionContinueAndCooldown = "continue-and-cooldown"
+	RequestScopedActionRetryCurrent        = "retry-current"
+	defaultRequestScopedRetryInterval      = 5 * time.Second
 )
 
 type requestStopError struct {
@@ -55,6 +58,49 @@ func (e requestStopError) Unwrap() error {
 
 func (e requestStopError) IsRequestStop() bool {
 	return true
+}
+
+type requestScopedCurrentRetryError struct {
+	cause    error
+	authID   string
+	interval time.Duration
+}
+
+func (e *requestScopedCurrentRetryError) Error() string {
+	if e == nil || e.cause == nil {
+		return ""
+	}
+	return e.cause.Error()
+}
+
+func (e *requestScopedCurrentRetryError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func wrapRequestScopedCurrentRetryError(err error, authID string, interval time.Duration) error {
+	if err == nil {
+		return nil
+	}
+	return &requestScopedCurrentRetryError{cause: err, authID: authID, interval: interval}
+}
+
+func (m *Manager) retryCurrentCredential(ctx context.Context, opts cliproxyexecutor.Options, err error) (cliproxyexecutor.Options, bool, error) {
+	var retryErr *requestScopedCurrentRetryError
+	if !errors.As(err, &retryErr) || retryErr == nil {
+		return opts, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opts.Metadata = cloneRequestMetadata(opts.Metadata)
+	opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = retryErr.authID
+	if errWait := m.getContinuityClock().Wait(ctx, retryErr.interval); errWait != nil {
+		return opts, true, errWait
+	}
+	return opts, true, nil
 }
 
 func isRequestStopError(err error) bool {
@@ -173,8 +219,9 @@ func cloneRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule)
 	out := make([]internalconfig.RequestScopedErrorRule, len(rules))
 	for i, r := range rules {
 		out[i] = internalconfig.RequestScopedErrorRule{
-			Status: r.Status,
-			Action: r.Action,
+			Status:               r.Status,
+			Action:               r.Action,
+			RetryIntervalSeconds: r.RetryIntervalSeconds,
 		}
 		if len(r.Match) > 0 {
 			out[i].Match = append([]string(nil), r.Match...)
@@ -194,8 +241,16 @@ func ResolveRequestScopedErrorRules(auth *Auth, cfg *internalconfig.Config) []in
 
 // MatchRequestScopedErrorRules evaluates an error against a pre-resolved rule list.
 func MatchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule, err error) (string, bool) {
-	if err == nil || len(rules) == 0 || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+	rule, ok := matchRequestScopedErrorRule(rules, err)
+	if !ok {
 		return "", false
+	}
+	return rule.Action, true
+}
+
+func matchRequestScopedErrorRule(rules []internalconfig.RequestScopedErrorRule, err error) (internalconfig.RequestScopedErrorRule, bool) {
+	if err == nil || len(rules) == 0 || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
+		return internalconfig.RequestScopedErrorRule{}, false
 	}
 
 	statusCode := statusCodeFromError(err)
@@ -230,19 +285,24 @@ func MatchRequestScopedErrorRules(rules []internalconfig.RequestScopedErrorRule,
 			continue
 		}
 
-		action := strings.ToLower(strings.TrimSpace(rule.Action))
-		switch action {
+		rule.Action = strings.ToLower(strings.TrimSpace(rule.Action))
+		switch rule.Action {
 		case RequestScopedActionStop,
 			RequestScopedActionStopAndCooldown,
 			RequestScopedActionContinue,
 			RequestScopedActionContinueAndCooldown:
-			return action, true
+			return rule, true
+		case RequestScopedActionRetryCurrent:
+			if rule.RetryIntervalSeconds <= 0 {
+				rule.RetryIntervalSeconds = int(defaultRequestScopedRetryInterval / time.Second)
+			}
+			return rule, true
 		default:
 			continue
 		}
 	}
 
-	return "", false
+	return internalconfig.RequestScopedErrorRule{}, false
 }
 
 // extractRequestScopedErrorRules retrieves the configured RequestScopedErrorRule list for an auth.
@@ -369,17 +429,27 @@ func MatchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 }
 
 func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Config) (string, bool) {
-	if err == nil || cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
-		return "", false
+	action, _, ok := matchRequestScopedErrorActionWithRetry(auth, err, cfg)
+	return action, ok
+}
+
+func matchRequestScopedErrorActionWithRetry(auth *Auth, err error, cfg *internalconfig.Config) (string, time.Duration, bool) {
+	rule, ok := matchRequestScopedErrorRule(extractRequestScopedErrorRules(auth, cfg), err)
+	if !ok {
+		return "", 0, false
 	}
-	return MatchRequestScopedErrorRules(extractRequestScopedErrorRules(auth, cfg), err)
+	var interval time.Duration
+	if rule.Action == RequestScopedActionRetryCurrent {
+		interval = min(time.Duration(rule.RetryIntervalSeconds), time.Duration(1<<63-1)/time.Second) * time.Second
+	}
+	return rule.Action, interval, true
 }
 
 func applyRequestScopedActionToResult(action string, okAction bool, result *Result) {
 	if !okAction || result == nil || result.Error == nil {
 		return
 	}
-	if action == RequestScopedActionStop || action == RequestScopedActionContinue {
+	if action == RequestScopedActionStop || action == RequestScopedActionContinue || action == RequestScopedActionRetryCurrent {
 		result.Error.Code = ErrorCodeRequestScoped
 	} else if action == RequestScopedActionStopAndCooldown || action == RequestScopedActionContinueAndCooldown {
 		result.Error.Code = ErrorCodeForceCooldown

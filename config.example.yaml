@@ -690,7 +690,10 @@ upstream:
 #             - "maximum_context_length$"
 #             - "^context_length_exceeded"
 #           action: "stop"     # "stop" (return error, no cooling), "stop-and-cooldown" (return error and cool down),
-#                              # "continue" (try next credential, no cooling), "continue-and-cooldown" (try next credential and cool down)
+#                              # "continue" (try next credential), "continue-and-cooldown" (cool down and try next credential),
+#                              # "retry-current" (retry this credential indefinitely while the rule matches; cancelable)
+#           retry-interval-seconds: 5 # positive integer seconds for retry-current; defaults to 5
+#           # Streaming retries only before output starts; global retry limits do not cap retry-current.
 #       base-url: "https://generativelanguage.googleapis.com"
 #       headers:
 #         X-Custom-Header: "custom-value"
@@ -1055,7 +1058,8 @@ upstream:
 #           match-regexr:
 #             - "maximum_context_length$"
 #             - "^context_length_exceeded"
-#           action: "stop" # "stop", "stop-and-cooldown", "continue", "continue-and-cooldown"
+#           action: "stop" # "stop", "stop-and-cooldown", "continue", "continue-and-cooldown", "retry-current"
+#           retry-interval-seconds: 5 # optional fixed delay for retry-current
 #       headers:
 #         X-Custom-Header: "custom-value"
 #         # Values starting with "$" dynamically copy the header value from downstream client requests.
@@ -1203,7 +1207,8 @@ oauth:
   #       match-regexr:
   #         - "maximum_context_length$"
   #         - "^context_length_exceeded"
-  #       action: "stop" # options: "stop", "stop-and-cooldown", "continue", "continue-and-cooldown"
+  #       action: "stop" # options: "stop", "stop-and-cooldown", "continue", "continue-and-cooldown", "retry-current"
+  #       retry-interval-seconds: 5 # optional fixed delay for retry-current
   #   aistudio:
   #     - status: 400
   #       match:

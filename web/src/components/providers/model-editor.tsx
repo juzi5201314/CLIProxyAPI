@@ -1,6 +1,6 @@
 // Shared model-list / excluded-models / fetch / combobox pieces used by both
 // the OpenAI-compatible provider editor and the typed key-entry editors.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowRight,
@@ -35,12 +35,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -950,6 +952,7 @@ export interface ScopedErrorRule {
   match?: string[];
   "match-regexr"?: string[];
   action: string;
+  "retry-interval-seconds"?: number;
 }
 
 /** Interactive form and raw JSON editor for the request-scoped-errors rules array. */
@@ -961,6 +964,7 @@ export function ScopedErrorsEditor({
   onChange: (value: unknown[] | undefined) => void;
 }) {
   const { t } = useTranslation();
+  const retryIntervalId = useId();
   const [mode, setMode] = useState<"form" | "json">("form");
   const [jsonText, setJsonText] = useState(() => (value && value.length > 0 ? JSON.stringify(value, null, 2) : ""));
 
@@ -969,11 +973,15 @@ export function ScopedErrorsEditor({
     return value.map((item) => {
       if (typeof item !== "object" || item === null) return { status: 400, action: "continue" };
       const raw = item as Record<string, unknown>;
+      const action = typeof raw.action === "string" ? raw.action : "continue";
       return {
         status: typeof raw.status === "number" ? raw.status : Number(raw.status) || 400,
         match: Array.isArray(raw.match) ? (raw.match as string[]) : [],
         "match-regexr": Array.isArray(raw["match-regexr"]) ? (raw["match-regexr"] as string[]) : [],
-        action: typeof raw.action === "string" ? raw.action : "continue",
+        action,
+        ...(action === "retry-current"
+          ? { "retry-interval-seconds": Math.max(1, Math.trunc(Number(raw["retry-interval-seconds"]) || 5)) }
+          : {}),
       };
     });
   }, [value]);
@@ -991,6 +999,9 @@ export function ScopedErrorsEditor({
       };
       if (r.match && r.match.length > 0) res.match = r.match;
       if (r["match-regexr"] && r["match-regexr"].length > 0) res["match-regexr"] = r["match-regexr"];
+      if (r.action === "retry-current") {
+        res["retry-interval-seconds"] = Math.max(1, Math.trunc(r["retry-interval-seconds"] || 5));
+      }
       return res;
     });
     onChange(cleaned);
@@ -1142,16 +1153,21 @@ export function ScopedErrorsEditor({
                     <Label className="text-xs text-muted-foreground shrink-0">{t("providers.scopedErrorAction")}:</Label>
                     <Select
                       value={rule.action || "stop-and-cooldown"}
-                      onValueChange={(val) => updateRule(index, { action: val })}
+                      onValueChange={(val) => updateRule(index, val === "retry-current"
+                        ? { action: val, "retry-interval-seconds": rule["retry-interval-seconds"] ?? 5 }
+                        : { action: val })}
                     >
                       <SelectTrigger className="h-7 w-52 text-xs">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="stop">{t("providers.actionStop")}</SelectItem>
-                        <SelectItem value="stop-and-cooldown">{t("providers.actionStopAndCooldown")}</SelectItem>
-                        <SelectItem value="continue">{t("providers.actionContinue")}</SelectItem>
-                        <SelectItem value="continue-and-cooldown">{t("providers.actionContinueAndCooldown")}</SelectItem>
+                        <SelectGroup>
+                          <SelectItem value="stop">{t("providers.actionStop")}</SelectItem>
+                          <SelectItem value="stop-and-cooldown">{t("providers.actionStopAndCooldown")}</SelectItem>
+                          <SelectItem value="continue">{t("providers.actionContinue")}</SelectItem>
+                          <SelectItem value="continue-and-cooldown">{t("providers.actionContinueAndCooldown")}</SelectItem>
+                          <SelectItem value="retry-current">{t("providers.actionRetryCurrent")}</SelectItem>
+                        </SelectGroup>
                       </SelectContent>
                     </Select>
                   </div>
@@ -1167,6 +1183,31 @@ export function ScopedErrorsEditor({
                   <Trash2 className="size-3.5" />
                 </Button>
               </div>
+
+              {rule.action === "retry-current" ? (
+                <FieldGroup>
+                  <Field>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <FieldLabel htmlFor={`${retryIntervalId}-${index}`}>
+                        {t("providers.retryIntervalSeconds")}
+                      </FieldLabel>
+                      <Input
+                        id={`${retryIntervalId}-${index}`}
+                        aria-describedby={`${retryIntervalId}-${index}-hint`}
+                        type="number"
+                        min={1}
+                        step={1}
+                        className="h-7 w-20"
+                        value={rule["retry-interval-seconds"] ?? 5}
+                        onChange={(e) => updateRule(index, { "retry-interval-seconds": Math.max(1, Math.trunc(Number(e.target.value) || 1)) })}
+                      />
+                    </div>
+                    <FieldDescription id={`${retryIntervalId}-${index}-hint`}>
+                      {t("providers.retryCurrentHint")}
+                    </FieldDescription>
+                  </Field>
+                </FieldGroup>
+              ) : null}
 
               {/* Match Substrings */}
               <div className="space-y-1">

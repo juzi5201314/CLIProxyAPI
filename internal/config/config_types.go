@@ -20,8 +20,10 @@ type RequestScopedErrorRule struct {
 	Match []string `yaml:"match,omitempty" json:"match,omitempty"`
 	// MatchRegexr matches regular expressions in the upstream error body.
 	MatchRegexr []string `yaml:"match-regexr,omitempty" json:"match-regexr,omitempty"`
-	// Action specifies the handling behavior: "stop", "stop-and-cooldown", "continue", "continue-and-cooldown".
+	// Action specifies the handling behavior for matched errors.
 	Action string `yaml:"action,omitempty" json:"action,omitempty"`
+	// RetryIntervalSeconds sets the fixed delay for the retry-current action.
+	RetryIntervalSeconds int `yaml:"retry-interval-seconds,omitempty" json:"retry-interval-seconds,omitempty"`
 }
 
 // PluginsConfig holds dynamic plugin system settings.
