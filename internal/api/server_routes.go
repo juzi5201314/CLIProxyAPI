@@ -81,6 +81,7 @@ func (s *Server) setupRoutes() {
 		})
 		v1.POST("/decisions", openaiHandlers.Decisions)
 		v1.POST("/files", openaiResponsesHandlers.Files)
+		v1.POST("/files/:file_id/video/view", openaiResponsesHandlers.Files)
 		v1.GET("/files", openaiResponsesHandlers.Files)
 		v1.GET("/files/:file_id", openaiResponsesHandlers.Files)
 		v1.GET("/files/:file_id/content", openaiResponsesHandlers.Files)

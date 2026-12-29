@@ -38,6 +38,31 @@ func TestResolveFilesEndpoint(t *testing.T) {
 	}
 }
 
+func TestFilesEndpointSupportsVideoView(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		a    *Auth
+		want bool
+	}{
+		{"direct", &Auth{Provider: "codex", Metadata: map[string]any{"access_token": "oauth", "account_id": "acct"}}, true},
+		{"no account", &Auth{Provider: "codex", Metadata: map[string]any{"access_token": "oauth"}}, false},
+		{"siwc", &Auth{Provider: "codex", Attributes: map[string]string{"use_siwc": "true"}, Metadata: map[string]any{"access_token": "oauth", "account_id": "acct"}}, false},
+		{"custom oauth", &Auth{Provider: "codex", Attributes: map[string]string{"base_url": "https://proxy.invalid/v1"}, Metadata: map[string]any{"access_token": "oauth", "account_id": "acct"}}, false},
+		{"codex key", &Auth{Provider: "codex", Attributes: map[string]string{"api_key": "key", "base_url": "https://proxy.invalid/custom/v1/"}}, true},
+		{"public api", &Auth{Provider: "codex", Attributes: map[string]string{"api_key": "key"}}, false},
+		{"regional api", &Auth{Provider: "codex", Attributes: map[string]string{"api_key": "key", "base_url": "https://eu.api.openai.com/v1"}}, false},
+		{"backend with key", &Auth{Provider: "codex", Attributes: map[string]string{"api_key": "key", "base_url": "https://chatgpt.com/backend-api"}}, false},
+		{"unrelated key", &Auth{Provider: "other", Attributes: map[string]string{"compat_name": "other", "api_key": "key", "base_url": "https://other.invalid/v1"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, ok := ResolveFilesEndpoint(t.Context(), tc.a, nil)
+			if !ok || ep.SupportsVideoView(tc.a) != tc.want {
+				t.Fatalf("unexpected eligibility for %v", ep)
+			}
+		})
+	}
+}
+
 func TestAcquireFilesAuthBindsAndFilters(t *testing.T) {
 	m := NewManager(nil, nil, nil)
 	m.RegisterExecutor(new(videoTestExecutor))

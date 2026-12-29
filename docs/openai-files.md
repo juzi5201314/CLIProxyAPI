@@ -10,6 +10,7 @@ The authenticated Files routes are enabled without a feature flag. The old multi
 | GET | `/v1/files` | One project, with `after`, `limit`, `order` and `purpose` query parameters. |
 | GET | `/v1/files/{file_id}` | Retrieve upstream file metadata. |
 | GET | `/v1/files/{file_id}/content` | Stream bytes, including range responses when supported. |
+| POST | `/v1/files/{file_id}/video/view` | [CPA extension](#remote-video-view): read one page of video metadata, images and/or audio as the original uploader. |
 | DELETE | `/v1/files/{file_id}` | Delete upstream; a local cache eviction is not a deletion. |
 
 ## Example
@@ -61,3 +62,104 @@ The [Codex CLI file client](https://github.com/openai/codex/blob/8eb11e410dab255
 ChatGPT does not promise public Files management endpoints. CPA requires a real upstream result for each operation. When the content endpoint is unavailable, CPA can use the signed download URL supplied at finalization for up to five minutes (bounded process memory only, no persistence, no redirect following). The URL is never returned as metadata. A permission error or explicit missing-file response does not trigger this path.
 
 A missing endpoint or unsupported operation returns HTTP 501 with `error.code=upstream_files_unsupported`. File-not-found, validation, permission, and rate-limit failures remain distinct. Files API support does not imply support for the separate multipart Uploads, Batches or Vector Stores APIs.
+
+## Remote video view
+
+`POST /v1/files/{file_id}/video/view` is a **CPA extension**, not OpenAI's [native Responses `video_read` protocol](https://developers.openai.com/api/docs/guides/tools-video-understanding). It makes no inference request. The authorized remote service decodes the video; there is no local FFmpeg requirement, transcription, download fallback or automatic page loop. The older, non-streaming `input_video_reference` bridge is unchanged.
+
+### Upload once and read on demand
+
+Use the same CPA client key for every call. This example requires `curl`, `jq` and a local `clip.mp4`. Set `KIND=api_key` for a Codex key pointing at another CPA. Use a model name registered at every hop; on a video upload the final OAuth hop uses the model hint for connector attribution, not inference.
+
+```sh
+set -eu
+BASE=${CPA_BASE_URL:-http://localhost:8317/v1}
+KIND=${KIND:-oauth}
+ID=$(curl -fsS "$BASE/files" \
+  -H "Authorization: Bearer $CPA_API_KEY" \
+  -H 'X-CPA-Files-Provider: codex' \
+  -H "X-CPA-Files-Auth-Kind: $KIND" \
+  -H 'X-CPA-Files-Model: gpt-6.3-astra' \
+  -F purpose=user_data -F 'file=@clip.mp4;type=video/mp4' | jq -er '.id')
+
+view() {
+  curl -fsS "$BASE/files/$ID/video/view" \
+    -H "Authorization: Bearer $CPA_API_KEY" \
+    -H 'Content-Type: application/json' --data-binary "$1"
+}
+view '{"modalities":[]}'
+view '{"start":5,"end":8,"fps":10,"resolution":720,"modalities":["frames","audio"]}' > page.json
+view '{"start":1,"end":2,"fps":1,"resolution":{"width":640,"height":360},"modalities":["frames"]}' > frames.json
+view '{"start":2,"end":4,"modalities":["audio"]}' > audio.json
+if cursor=$(jq -er '.next_cursor // empty' page.json); then
+  view "$(jq -cn --arg cursor "$cursor" '{cursor:$cursor}')" > next.json
+fi
+```
+
+### Wire contract
+
+Send a JSON object, up to 64 KiB. All fields are optional. Omitting a field leaves the connector default in effect; `null`, duplicate fields, unknown fields, remote URLs and client-supplied source references are not supported.
+
+| Field | Meaning |
+| --- | --- |
+| `start`, `end` | Finite seconds in `[start, end)`. Start must be nonnegative. If specified, end must exceed start (zero for validation when start is omitted). |
+| `fps` | Number in `(0, 60]`. |
+| `resolution` | Positive integer short-edge limit, or `{"width":1280,"height":720}`. Each integer is at most 2048. |
+| `modalities` | `[]` for metadata only, `["frames"]`, `["audio"]` or both in either order. |
+| `cursor` | Nonempty opaque string. Pass back the returned `next_cursor` unchanged for the same file. CPA does not interpret it, fetch a URL, or generate a replacement. Follow any additional continuation instructions from the upstream. |
+
+Example CPA response, **illustrative**, not a captured connector response (base64 abbreviated):
+
+```json
+{
+  "file_id": "file_example",
+  "metadata": {"duration_seconds": 12.5, "has_audio": true},
+  "content": [
+    {"type":"text", "text":"Frame at 5.12 s"},
+    {"type":"image", "mimeType":"image/jpeg", "data":"...", "timestamp_seconds":5.12},
+    {"type":"audio", "mimeType":"audio/wav", "data":"...", "start_seconds":5.01}
+  ],
+  "next_cursor": null
+}
+```
+
+- `file_id` and the ordered `content` array identify a single page. Media `data` is base64, not a URL. `mime_type` and base64 data URLs are normalized to bare `data` and `mimeType` when a MIME type is present. Do not assume JPEG, WAV, a sampling interval, or even that every requested modality is present. CPA does not synthesize timestamps, sample rates, dimensions, or missing audio. A media request with no requested media, malformed data or unsupported blocks fails rather than producing a partial page or textual analysis.
+- `structuredContent`, `sampling`, `pagination`, media hints in `_meta` and descriptive text are retained when available, with private fields filtered. `metadata` uses the upstream metadata object when available, otherwise the metadata in structured content or a JSON object in a text block. Inspect the original blocks as well: the connector can describe timing in text. `next_cursor` is surfaced from explicit page, structured, metadata or JSON text fields when present; absent or null means there is no continuation to send. Never infer a cursor from the last frame.
+- **CPA resource limits:** 64 MiB per encoded upstream page (including MCP framing) and outgoing page, 1 MiB for aggregate non-data block fields and per metadata object. These are not advertised OpenAI limits. Each hop buffers and validates one page before writing it. Limit concurrent requests with the existing credential concurrency settings. The bridge's 360-pixel, 12-frame and four-read constraints do not apply. The upstream can still enforce its own limits, permissions and availability. Files routes bypass CPA request-body and response-body logging. Protect saved media and avoid recording it in client or reverse-proxy logs.
+
+### Chained CPA configuration
+
+No new switch is required. Every CPA must support the extension. On the local CPA, use a Codex API key whose value is a **client key of the next CPA**, not the ChatGPT token. Example v8 configuration fragment:
+
+```yaml
+config-version: 8
+access:
+  api-keys: ["replace-with-local-client-key"]
+api-keys:
+  codex:
+    - name: remote-cpa
+      base-url: "https://remote-cpa.example.com/v1"
+      models:
+        - name: gpt-6.3-astra
+      keys:
+        - api-key: "replace-with-remote-cpa-client-key"
+```
+
+Use the Files API root, including any path prefix and `/v1` exactly once. Upload and view use the same configured root. Each hop authenticates its own client and binds the upstream credential, account, project, organization and endpoint. `X-CPA-Files-Provider` and `X-CPA-Files-Auth-Kind` select the local upload route only; the model hint is forwarded on Codex key uploads. Configure the final CPA with an eligible, authorized Codex ChatGPT OAuth account. In a mixed pool, isolate the intended upload route (for example, use a dedicated upstream or configure `X-CPA-Files-Auth-Kind: oauth` in the final key provider's static `headers`). A public OpenAI API key, SIWC public-API route or unrelated compatibility provider is not a substitute for the connector.
+
+Unlike shared Files operations, view requires the **original authenticated uploader at each hop**, checked by a caller hash. Merely listing or retrieving an ID cannot grant access. Use the same route and client identity until deletion or expiry. With no persistent binding, eviction or restart requires a new upload. Entries created before uploader tracking also require a new upload. Do not share a binding store between separate tiers. No credential search, redirect, model fallback or automatic re-upload occurs.
+
+| Status | Meaning |
+| --- | --- |
+| 400 / 413 | Invalid arguments or file ID / request too large. |
+| 401 / 403 / 429 | Authentication, permission or rate limits; no account rotation. |
+| 404 `file_not_found` | Missing, deleted, expired, unbound or different caller's file. |
+| 409 / 503 | Conflicting or unavailable upload binding, project or credential. |
+| 501 `upstream_video_view_unsupported` | Missing extension, unsupported channel or recognized missing MCP tool. This does not imply that native Responses video is unavailable. |
+| 502 `video_view_response_too_large` / `upstream_video_view_error` | Request a smaller page, or check for invalid media, mismatched IDs, redirects, transport or connector failures. |
+
+### Client integration (including moc)
+
+Expose a normal client-side function tool for a video in the main session. Bind its file ID in the client rather than accepting a model-supplied URL. Let the model choose the view parameters, execute the POST after receiving a complete tool call, and return the blocks under the same `call_id`. In a compatible Codex `function_call_output.output` array, use `input_text` for descriptions and metadata, `input_image` with `image_url: "data:<mimeType>;base64,<data>"` for images and `input_audio` with the analogous `audio_url` for audio. Carry timing and pagination hints in text alongside the corresponding media. Keep the original order, enforce the receiving model's media limits and continue the existing tool loop. Do not substitute transcripts or send base64 as text. This endpoint neither changes Responses/SSE/WebSocket routing nor guarantees a given model transport accepts inline audio. Separate model requests containing replayed media have their own logging policy.
+
+The reference is [Codex 0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0): [file argument handling](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/mcp_openai_file.rs), [MCP calls](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/mcp_tool_call.rs), [upload attribution](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/files.rs), [media projection](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/models/mcp_content.rs) and [tool output](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/tools/context.rs). These describe generic MCP blocks, not a fixed video-specific metadata schema. CPA reuses its `video_understanding.video_view` call with the finalized `sediment://` reference. The connector's live return fields and entitlements have not been verified against a subscription here.

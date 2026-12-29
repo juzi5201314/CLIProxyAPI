@@ -87,7 +87,7 @@ func (h *OpenAIResponsesAPIHandler) responseFiles(ctx context.Context, headers h
 		if binding.AuthID == "" {
 			return
 		}
-		if route.AuthID != "" && route.fileBinding != binding {
+		if route.AuthID != "" && !route.fileBinding.sameRoute(binding) {
 			failure = fileConflict()
 			return
 		}
@@ -108,7 +108,7 @@ func (h *OpenAIResponsesAPIHandler) responseFiles(ctx context.Context, headers h
 		a, found := h.AuthManager.GetByID(route.AuthID)
 		ctx = auth.WithCodexExtraUserAgentsIfUnset(ctx, h.codexExtraUserAgents())
 		endpoint, available := auth.ResolveFilesEndpoint(ctx, a, headers)
-		if !found || !available || bindingFor(a, endpoint, scope) != route.fileBinding {
+		if !found || !available || !bindingFor(a, endpoint, scope).sameRoute(route.fileBinding) {
 			return route, &interfaces.ErrorMessage{StatusCode: 409, Error: errors.New("The original upstream credential or project for this file is unavailable")}
 		}
 	}

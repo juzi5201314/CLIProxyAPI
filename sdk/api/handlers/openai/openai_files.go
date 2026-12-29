@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -39,7 +40,14 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 		fileError(c, 400, "invalid_file_id", "Invalid file ID")
 		return
 	}
-	if r.Method == http.MethodPost {
+	view := strings.HasSuffix(c.FullPath(), "/video/view")
+	var viewParams codexvideo.ViewRequest
+	if view {
+		var ok bool
+		if viewParams, ok = readVideoView(c); !ok {
+			return
+		}
+	} else if r.Method == http.MethodPost {
 		media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || media != "multipart/form-data" || params["boundary"] == "" {
 			fileError(c, 400, "invalid_multipart", "Expected multipart/form-data with file and purpose")
@@ -74,6 +82,10 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 		fileError(c, 503, "file_binding_unavailable", "Cannot determine the file's upstream project")
 		return
 	}
+	if view && !bound.canView(handlers.RequestCallerScope(c)) {
+		fileError(c, 404, "file_not_found", "No active upload for this file and caller")
+		return
+	}
 	scope, ok := bound.requestScope(r.Header)
 	if !ok {
 		fileError(c, 409, "file_project_changed", "The file belongs to a different OpenAI project")
@@ -101,8 +113,16 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 	}
 	defer release()
 	binding := bindingFor(a, endpoint, scope)
-	if bound.AuthID != "" && binding != bound {
+	if bound.AuthID != "" && !binding.sameRoute(bound) {
 		fileError(c, 409, "file_project_changed", "The upstream project for this file has changed")
+		return
+	}
+	if id != "" && bound.AuthID != "" {
+		binding = bound
+	}
+	videoRoute := r.Method == http.MethodPost && endpoint.SupportsVideoView(a)
+	if view && !videoRoute {
+		videoViewUnsupported(c)
 		return
 	}
 	ctx := h.AuthManager.WithAuthTransport(auth.WithFilesScope(r.Context(), binding.FilesScope), a)
@@ -128,7 +148,10 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 		target += "/content"
 	}
 	var body io.Reader
-	if r.Method == http.MethodPost && !endpoint.ChatGPT {
+	if view && !endpoint.ChatGPT {
+		target += "/video/view"
+		body = viewParams.Body()
+	} else if r.Method == http.MethodPost && !endpoint.ChatGPT {
 		body = r.Body
 	}
 	up, err := http.NewRequestWithContext(ctx, r.Method, target, body)
@@ -136,7 +159,10 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 		fileError(c, 502, "files_endpoint_invalid", "Invalid upstream Files endpoint")
 		return
 	}
-	if body != nil {
+	if view {
+		up.Header.Set("Content-Type", "application/json")
+		up.Header.Set("Accept", "application/json")
+	} else if body != nil {
 		up.ContentLength = r.ContentLength
 		up.Header.Set("Content-Type", r.Header.Get("Content-Type"))
 	}
@@ -144,7 +170,19 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 	if !endpoint.ChatGPT {
 		scope.ApplyHeaders(up.Header)
 	}
+	upload := r.Method == http.MethodPost && !view
+	if upload {
+		binding.Uploader = handlers.RequestCallerScope(c)
+		// The last CPA needs the model for connector attribution. Selection
+		// hints for the local provider and credential kind are hop-local.
+		if videoRoute && !endpoint.ChatGPT && selection.Model != "" {
+			up.Header.Set("X-CPA-Files-Model", selection.Model)
+		}
+	}
 	for _, key := range []string{"User-Agent", "OpenAI-Beta", "X-Client-Request-Id", "Idempotency-Key", "Range", "If-Range", "If-None-Match", "If-Modified-Since"} {
+		if view && key != "User-Agent" {
+			continue
+		}
 		if v := r.Header.Get(key); v != "" {
 			up.Header.Set(key, v)
 		}
@@ -163,9 +201,18 @@ func (h *OpenAIResponsesAPIHandler) Files(c *gin.Context) {
 		if account != "" {
 			up.Header.Set("ChatGPT-Account-ID", account)
 		}
+	} else if upload && videoRoute {
+		binding.RelayTarget = fileRelayTarget(up)
+	} else if view && binding.RelayTarget != fileRelayTarget(up) {
+		fileError(c, 409, "file_project_changed", "The upstream Files credential or project has changed")
+		return
+	}
+	if view {
+		serveVideoView(c, &client, up, binding, id, viewParams)
+		return
 	}
 	forceUserData := a.Attributes[auth.AttributeForceFilePurposeUserData] == "true" && a.AuthKind() == auth.AuthKindAPIKey
-	if r.Method == http.MethodPost && (endpoint.ChatGPT || forceUserData) {
+	if upload && (endpoint.ChatGPT || forceUserData) {
 		h.uploadFile(c, &client, up, binding)
 		return
 	}
@@ -249,11 +296,7 @@ func (h *OpenAIResponsesAPIHandler) uploadFile(c *gin.Context, client *http.Clie
 		h.sendFileRequest(c, client, up, binding, "", false)
 		return
 	}
-	remote := codexvideo.Remote{
-		Client:    client,
-		Token:     strings.TrimPrefix(up.Header.Get("Authorization"), "Bearer "),
-		AccountID: up.Header.Get("ChatGPT-Account-ID"),
-	}
+	remote := codexFilesRemote(client, up)
 	name := part.Filename
 	model := ""
 	if strings.HasPrefix(strings.ToLower(part.Header.Get("Content-Type")), "video/") || strings.HasSuffix(strings.ToLower(name), ".mp4") || strings.HasSuffix(strings.ToLower(name), ".webm") {

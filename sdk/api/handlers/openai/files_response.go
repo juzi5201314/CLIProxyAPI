@@ -166,7 +166,7 @@ func (h *OpenAIResponsesAPIHandler) forwardFileResponse(c *gin.Context, client *
 
 func (h *OpenAIResponsesAPIHandler) forwardCodexDownload(c *gin.Context, client *http.Client, id string, binding fileBinding) bool {
 	d, ok := h.files.downloads.Get(id)
-	if !ok || d.binding != binding {
+	if !ok || !d.binding.sameRoute(binding) {
 		return false
 	}
 	if !time.Now().Before(d.until) {

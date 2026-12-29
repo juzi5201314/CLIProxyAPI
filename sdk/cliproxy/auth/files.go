@@ -44,6 +44,29 @@ func ResolveFilesEndpoint(ctx context.Context, a *Auth, headers http.Header) (Fi
 	return FilesEndpoint{BaseURL: base}, true
 }
 
+// SupportsVideoView checks a resolved Files route, not the legacy inference
+// bridge. Only a direct ChatGPT account or a configured Codex key upstream
+// can serve this extension. The public OpenAI API has a different protocol.
+func (ep FilesEndpoint) SupportsVideoView(a *Auth) bool {
+	if a == nil || !strings.EqualFold(a.Provider, "codex") || isAuthDisabled(a) {
+		return false
+	}
+	if ep.ChatGPT {
+		account, _ := a.Metadata["account_id"].(string)
+		return a.AuthKind() == AuthKindOAuth && strings.TrimSpace(account) != "" && a.Attributes[AttributeAPIKey] == ""
+	}
+	if a.AuthKind() != AuthKindAPIKey || strings.TrimSpace(a.Attributes[AttributeAPIKey]) == "" {
+		return false
+	}
+	u, err := url.Parse(ep.BaseURL)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return host != "api.openai.com" && !strings.HasSuffix(host, ".api.openai.com") &&
+		host != "chatgpt.com" && !strings.HasSuffix(host, ".chatgpt.com")
+}
+
 // FilesSelection narrows scheduling without requiring a model in the Files wire format.
 type FilesSelection struct {
 	Provider string

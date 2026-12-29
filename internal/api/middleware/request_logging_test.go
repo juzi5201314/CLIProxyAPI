@@ -35,6 +35,20 @@ func TestFilesAreNotCapturedForRequestLogs(t *testing.T) {
 	}
 }
 
+func TestFilesVideoViewSkipsBodyLogs(t *testing.T) {
+	dir := t.TempDir()
+	r := gin.New()
+	r.Use(RequestLoggingMiddleware(logging.NewFileRequestLogger(true, dir, "", 5)))
+	r.POST("/v1/files/:file_id/video/view", func(c *gin.Context) {
+		c.Data(200, "application/json", []byte(`{"content":[{"type":"audio","data":"YXVkaW8="}]}`))
+	})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/files/file_test/video/view", strings.NewReader(`{"cursor":"private"}`)))
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 || w.Code != 200 {
+		t.Fatalf("video view status=%d, log files=%d, err=%v", w.Code, len(entries), err)
+	}
+}
+
 func TestShouldSkipMethodForRequestLogging(t *testing.T) {
 	tests := []struct {
 		name string

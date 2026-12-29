@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -48,12 +49,14 @@ const (
 	productSKU         = "codex"
 	originator         = "codex_cli_rs"
 
+	// These defaults belong only to the legacy frames-only inference bridge.
 	viewResolution = 360
 	maxFrames      = 12
 	maxSourceRef   = 1024
 
 	maxJSONResponseBytes = 1 << 20
-	maxMCPResponseBytes  = 64 << 20
+	// MaxViewResponseBytes bounds the entire encoded page, including SSE framing.
+	MaxViewResponseBytes = 64 << 20
 	maxErrorBodyBytes    = 512
 )
 
@@ -131,7 +134,15 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
 	if err := args.SetRaw("modalities", `["frames"]`); err != nil {
 		return nil, err
 	}
+	result, err := r.callVideoView(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return framesFromResult(result)
+}
 
+// Both the legacy inference bridge and standalone media reads use this call.
+func (r Remote) callVideoView(ctx context.Context, args *ojson.Doc) ([]byte, error) {
 	call := ojson.NewDocString(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`)
 	if err := setAll(call,
 		"params.name", videoViewTool,
@@ -150,11 +161,7 @@ func (r Remote) View(ctx context.Context, ref string, start, end, fps float64) (
 	if err := session.initialize(ctx); err != nil {
 		return nil, err
 	}
-	result, err := session.request(ctx, call.Bytes(), "1")
-	if err != nil {
-		return nil, err
-	}
-	return framesFromResult(result)
+	return session.request(ctx, call.Bytes(), "1")
 }
 
 func (r Remote) checkAuth() error {
@@ -338,14 +345,23 @@ func (s *mcpSession) request(ctx context.Context, body []byte, id string) ([]byt
 	if message == nil {
 		return nil, errors.New("codexvideo: MCP server accepted a request without a response")
 	}
-	if rpcErr := ojson.GetBytes(message, "error"); rpcErr.Exists() {
-		return nil, fmt.Errorf("codexvideo: MCP error %d: %s", rpcErr.Get("code").Int(), truncate(rpcErr.Get("message").String()))
+	if !utf8.Valid(message) || !ojson.ValidBytes(message) {
+		return nil, errors.New("codexvideo: invalid MCP response")
 	}
-	result := ojson.GetBytes(message, "result")
-	if !result.Exists() {
+	if rpcErr := ojson.GetBytesNoCopy(message, "error"); rpcErr.Exists() {
+		if rpcErr.Get("code").Int() == -32601 || missingViewTool(rpcErr.Get("message").String()) {
+			return nil, ErrViewUnsupported
+		}
+		if rpcErr.Get("code").Int() == -32602 {
+			return nil, upstreamStatus{code: http.StatusBadRequest}
+		}
+		return nil, fmt.Errorf("codexvideo: MCP error %d", rpcErr.Get("code").Int())
+	}
+	result := ojson.GetBytesNoCopy(message, "result")
+	if !result.IsObject() {
 		return nil, errors.New("codexvideo: MCP response has no result")
 	}
-	return []byte(result.Raw), nil
+	return message[result.Index : result.Index+len(result.Raw)], nil
 }
 
 // post sends one message using the streamable HTTP transport. For requests it
@@ -371,20 +387,26 @@ func (s *mcpSession) post(ctx context.Context, body []byte, id string) ([]byte, 
 		return nil, nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusTooManyRequests {
-			return nil, upstreamStatus{code: resp.StatusCode}
-		}
-		payload, _ := readLimited(resp.Body, maxErrorBodyBytes)
 		if resp.StatusCode == http.StatusNotFound && s.sessionID != "" {
 			return nil, errors.New("codexvideo: MCP session expired with 404 Not Found")
 		}
-		return nil, fmt.Errorf("codexvideo: MCP request failed with status %d: %s", resp.StatusCode, errorBody(payload))
+		switch resp.StatusCode {
+		case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+			return nil, ErrViewUnsupported
+		}
+		if resp.StatusCode >= 400 && resp.StatusCode <= 599 {
+			return nil, fmt.Errorf("codexvideo: MCP request failed with status %d: %w", resp.StatusCode, upstreamStatus{code: resp.StatusCode})
+		}
+		return nil, errors.New("codexvideo: unexpected MCP redirect")
 	}
 	if id == "" {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
 		return nil, nil
 	}
-	body2 := &limitedReader{r: resp.Body, remaining: maxMCPResponseBytes}
+	if resp.ContentLength > MaxViewResponseBytes {
+		return nil, ErrViewTooLarge
+	}
+	body2 := &limitedReader{r: resp.Body, remaining: MaxViewResponseBytes}
 	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
 	switch mediaType {
 	case "text/event-stream":
@@ -434,54 +456,53 @@ func (s *mcpSession) close(ctx context.Context) {
 
 func readEventStream(body io.Reader, id string) ([]byte, error) {
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxMCPResponseBytes)
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxViewResponseBytes)
 	var (
 		data      bytes.Buffer
 		hasData   bool
 		eventName string
 	)
 	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
+		line := scanner.Bytes()
+		if len(line) == 0 {
 			if hasData && (eventName == "" || eventName == "message") && isResponseFor(data.Bytes(), id) {
-				return append([]byte(nil), data.Bytes()...), nil
+				return data.Bytes(), nil
 			}
 			data.Reset()
 			hasData = false
 			eventName = ""
 			continue
 		}
-		if strings.HasPrefix(line, ":") {
+		if line[0] == ':' {
 			continue
 		}
-		field, value, _ := strings.Cut(line, ":")
-		value = strings.TrimPrefix(value, " ")
-		switch field {
+		field, value, _ := bytes.Cut(line, []byte(":"))
+		value = bytes.TrimPrefix(value, []byte(" "))
+		switch string(field) {
 		case "data":
 			if hasData {
 				data.WriteByte('\n')
 			}
-			data.WriteString(value)
+			data.Write(value)
 			hasData = true
 		case "event":
-			eventName = value
+			eventName = string(value)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("codexvideo: read MCP event stream: %w", err)
 	}
 	if hasData && (eventName == "" || eventName == "message") && isResponseFor(data.Bytes(), id) {
-		return append([]byte(nil), data.Bytes()...), nil
+		return data.Bytes(), nil
 	}
 	return nil, errors.New("codexvideo: MCP event stream ended without a response")
 }
 
 func isResponseFor(message []byte, id string) bool {
-	parsed := ojson.ParseBytes(message)
-	if parsed.Get("method").Exists() {
+	if ojson.GetBytesNoCopy(message, "method").Exists() {
 		return false
 	}
-	return strings.TrimSpace(parsed.Get("id").Raw) == id && (parsed.Get("result").Exists() || parsed.Get("error").Exists())
+	return strings.TrimSpace(ojson.GetBytesNoCopy(message, "id").Raw) == id && (ojson.GetBytesNoCopy(message, "result").Exists() || ojson.GetBytesNoCopy(message, "error").Exists())
 }
 
 func framesFromResult(result []byte) ([]string, error) {
@@ -509,7 +530,7 @@ func framesFromResult(result []byte) ([]string, error) {
 			if len(frames) == maxFrames {
 				continue
 			}
-			if !validImageMIME(block.MimeType) {
+			if !validMediaMIME(block.MimeType, "image") {
 				return nil, fmt.Errorf("codexvideo: video_view returned unsupported image type %q", truncate(block.MimeType))
 			}
 			if _, err := base64.StdEncoding.ValidateString(block.Data); err != nil || block.Data == "" {
@@ -535,8 +556,8 @@ func videoFileName(data []byte) string {
 	return "video.mp4"
 }
 
-func validImageMIME(mime string) bool {
-	subtype, ok := strings.CutPrefix(mime, "image/")
+func validMediaMIME(mime, kind string) bool {
+	subtype, ok := strings.CutPrefix(mime, kind+"/")
 	if !ok || subtype == "" || len(mime) > 100 {
 		return false
 	}
@@ -614,7 +635,11 @@ type limitedReader struct {
 
 func (l *limitedReader) Read(p []byte) (int, error) {
 	if l.remaining <= 0 {
-		return 0, fmt.Errorf("response exceeds %d bytes", maxMCPResponseBytes)
+		var extra [1]byte
+		if n, err := l.r.Read(extra[:]); n == 0 {
+			return 0, err
+		}
+		return 0, ErrViewTooLarge
 	}
 	if int64(len(p)) > l.remaining {
 		p = p[:l.remaining]

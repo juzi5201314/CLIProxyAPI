@@ -20,6 +20,11 @@ type fileBinding struct {
 	auth.FilesScope
 	Target  string `json:"target"`
 	ChatGPT bool   `json:"chatgpt,omitempty"`
+	// Only uploads can grant standalone video access. Listings, downloads and
+	// metadata lookup must not grant or transfer it to another caller.
+	Uploader    string `json:"uploader,omitempty"`
+	RelayTarget string `json:"relay_target,omitempty"`
+	ExpiresAt   int64  `json:"expires_at,omitempty"`
 }
 
 func bindingFor(a *auth.Auth, endpoint auth.FilesEndpoint, scope auth.FilesScope) fileBinding {
@@ -27,6 +32,24 @@ func bindingFor(a *auth.Auth, endpoint auth.FilesEndpoint, scope auth.FilesScope
 	scope.AuthID = a.ID
 	target := kvstore.HashKeyPart(strings.Join([]string{a.Provider, endpoint.BaseURL, account, a.Attributes[auth.AttributeAPIKey]}, "\x00"))
 	return fileBinding{FilesScope: scope, Target: target, ChatGPT: endpoint.ChatGPT}
+}
+
+func (b fileBinding) sameRoute(other fileBinding) bool {
+	return b.FilesScope == other.FilesScope && b.Target == other.Target && b.ChatGPT == other.ChatGPT
+}
+
+func (b fileBinding) canView(caller string) bool {
+	return b.AuthID != "" && b.Uploader != "" && b.Uploader == caller &&
+		(b.ExpiresAt == 0 || time.Now().Unix() < b.ExpiresAt)
+}
+
+// A Codex key can have configured header overrides. Bind their effective
+// identity too, without persisting keys or pinning expiring OAuth tokens.
+func fileRelayTarget(up *http.Request) string {
+	return kvstore.HashKeyPart(strings.Join([]string{
+		up.Host, up.Header.Get("Authorization"), up.Header.Get("OpenAI-Project"),
+		up.Header.Get("OpenAI-Organization"), up.Header.Get("ChatGPT-Account-ID"),
+	}, "\x00"))
 }
 
 func (b fileBinding) requestScope(headers http.Header) (auth.FilesScope, bool) {
@@ -94,14 +117,18 @@ func (b *fileBindings) remember(ctx context.Context, id string, expiration int64
 			return
 		}
 	}
+	if expiration > 0 {
+		binding.ExpiresAt = expiration
+	}
 	b.ids.Set(strings.Clone(id), binding)
 	if !persist {
 		return
 	}
 	var ttl time.Duration
-	if expiration > 0 {
-		ttl = time.Until(time.Unix(expiration, 0))
+	if binding.ExpiresAt > 0 {
+		ttl = time.Until(time.Unix(binding.ExpiresAt, 0))
 		if ttl <= 0 {
+			b.forget(ctx, id)
 			return
 		}
 	}
