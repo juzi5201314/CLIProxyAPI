@@ -4432,7 +4432,7 @@ func (s *SessionAffinitySelector) peekRequestBinding(providers []string, model s
 	}
 
 	info, _ := cliproxysession.ExtractSessionInfo(opts.Headers, opts.OriginalRequest, opts.Metadata)
-	primaryID, fallbackID, aliases := explicitSessionIDsFromInfo(info, opts.OriginalRequest)
+	primaryID, fallbackID, aliases := explicitSessionIDsFromInfo(info, opts.Headers, opts.OriginalRequest)
 	if primaryID == "" && s.matcher != nil {
 		turns := cliproxysession.ExtractCanonicalTurns(opts.SourceFormat, opts.OriginalRequest)
 		fingerprints, minPrefixLength, tailFingerprints, envDigest := s.matcher.PrepareExt(turns)
@@ -4614,26 +4614,43 @@ func extractExplicitSessionIDsWithAliases(headers http.Header, payload []byte, m
 	if !ok || info.ClientType == "lcp" {
 		return "", "", nil
 	}
+	primary, fallback, aliases := explicitSessionIDsFromInfo(info, headers, payload)
 	if metadata != nil {
 		if info.IsFork {
 			metadata[cliproxyexecutor.IsForkMetadataKey] = true
 		}
 		if info.ParentSessionID != "" {
-			metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = info.ParentSessionID
+			metadata[cliproxyexecutor.ParentSessionIDMetadataKey] = fallback
 		}
 	}
-	return explicitSessionIDsFromInfo(info, payload)
+	return primary, fallback, aliases
 }
 
-func explicitSessionIDsFromInfo(info cliproxysession.SessionInfo, payload []byte) (string, string, []string) {
+func explicitSessionIDsFromInfo(info cliproxysession.SessionInfo, headers http.Header, payload []byte) (string, string, []string) {
 	if info.SessionID == "" || info.ClientType == "lcp" {
 		return "", "", nil
 	}
 	fallback := info.ParentSessionID
-	if fallback == "" && strings.HasPrefix(info.SessionID, "pck:") && len(payload) > 0 {
+	if !strings.HasPrefix(info.SessionID, "pck:") {
+		return info.SessionID, fallback, info.AliasSessionIDs
+	}
+	if fallback == "" {
 		fallback = extractConversationAlias(payload)
 	}
+	// Codex can send the same ID as Session-Id on WebSocket and only as
+	// prompt_cache_key on HTTP. Unify routing, not provider-state identity.
+	if IsCodexClientUserAgent(headerValueFromHTTPHeader(headers, "User-Agent")) {
+		return codexPromptCacheSessionID(info.SessionID), codexPromptCacheSessionID(fallback), info.AliasSessionIDs
+	}
 	return info.SessionID, fallback, info.AliasSessionIDs
+}
+
+func codexPromptCacheSessionID(id string) string {
+	// Don't let opaque cache keys impersonate a composed Codex agent ID.
+	if raw, ok := strings.CutPrefix(id, "pck:"); ok && !strings.Contains(raw, ":agent:") {
+		return cliproxysession.BoundSessionIdentity("codex:" + raw)
+	}
+	return id
 }
 
 // extractSessionIDs returns (primaryID, fallbackID) for session affinity.
