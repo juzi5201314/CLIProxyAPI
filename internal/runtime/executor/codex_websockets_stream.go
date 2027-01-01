@@ -277,6 +277,15 @@ func (e *CodexWebsocketsExecutor) executeStreamOnce(ctx context.Context, auth *c
 	reporter.Upstream.ObserveWebsocket(wsURL)
 	if errSend := writeCodexWebsocketRequest(ctx, sess, conn, closer, wsReqBody); errSend != nil {
 		errSend = mapCodexWebsocketWriteError(sess, conn, errSend)
+		// A close reply already won the writer lock: the create was never sent.
+		// Other write failures have an unknown outcome and must not be replayed.
+		if errors.Is(errSend, websocket.ErrCloseSent) && cliproxyexecutor.DownstreamWebsocket(ctx) && isCodexAccountBusyClose(sess.upstreamDisconnectError(conn)) {
+			busy := cliproxyauth.NewWebsocketAccountBusyError(auth, req.Model, time.Now())
+			e.invalidateUpstreamConnWithoutDisconnectNotify(sess, conn, "send_error", busy)
+			sess.clearActive(conn, readCh)
+			unlockStreamSession()
+			return nil, busy
+		}
 		helps.RecordAPIWebsocketError(ctx, e.cfg, "send", errSend)
 		if sess != nil && !isEphemeralSession && cliproxyexecutor.DownstreamWebsocket(ctx) {
 			// A failed write may still have delivered the create: never send it again.
@@ -438,7 +447,7 @@ func (e *CodexWebsocketsExecutor) executeStreamOnce(ctx context.Context, auth *c
 			}
 			msgType, payload, errRead := readCodexWebsocketMessage(ctx, sess, conn, readCh)
 			if errRead != nil {
-				mappedErr := codexWebsocketTurnEventID(mapCodexWebsocketReadError(errRead), originalPayload)
+				mappedErr := codexWebsocketTurnEventID(codexWebsocketStreamReadError(ctx, auth, req.Model, errRead), originalPayload)
 				if sess != nil {
 					e.invalidateUpstreamConn(sess, conn, "read_error", mappedErr)
 					sess.clearActive(conn, readCh)
@@ -817,7 +826,7 @@ func (e *CodexWebsocketsExecutor) executeStreamOnce(ctx context.Context, auth *c
 					_ = send(cliproxyexecutor.StreamChunk{Err: ctx.Err()})
 					return
 				}
-				mappedErr := codexWebsocketTurnEventID(mapCodexWebsocketReadError(errRead), originalPayload)
+				mappedErr := codexWebsocketTurnEventID(codexWebsocketStreamReadError(ctx, auth, req.Model, errRead), originalPayload)
 				terminateReason = "read_error"
 				terminateErr = mappedErr
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "read", mappedErr)

@@ -938,11 +938,15 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 				errRead = codexWebsocketTurnTransportError(errRead)
 			}
 			sess.markTerminalError(conn, errRead)
+			// A busy refusal belongs to the request. Let the conductor try another
+			// credential before the disconnect subscriber can close the client.
+			busyTurn := recoverTransport && isCodexAccountBusyClose(errRead) &&
+				(sess.hasActiveTurn(conn) || sess.getLastEventType(conn) == "")
 			invalidate := func() {
-				e.invalidateUpstreamConn(sess, conn, "upstream_disconnected", errRead)
+				e.invalidateUpstreamConnWithNotify(sess, conn, "upstream_disconnected", errRead, !busyTurn)
 			}
 			invalidated := false
-			if cliproxyexecutor.IsUpstreamWebsocketTurnError(errRead) {
+			if busyTurn || cliproxyexecutor.IsUpstreamWebsocketTurnError(errRead) {
 				// Drop the dead connection before the turn error is visible, so the next
 				// create reconnects instead of writing to it.
 				invalidate()
@@ -1078,7 +1082,8 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 							// which never covered error events.
 							sess.terminalResponseIDs[terminalID] = ""
 						}
-						if runningActive && terminalID != "" && sess.activeResponseID == terminalID {
+						// A terminal-only response also leaves the socket idle.
+						if (runningActive && sess.activeResponseID == terminalID) || (!failure && sess.activeResponseID == "") {
 							sess.activeResponseTerminal = true
 						} else if failure {
 							if sess.duplexPendingCreates > 0 {

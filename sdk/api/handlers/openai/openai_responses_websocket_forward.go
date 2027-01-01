@@ -813,7 +813,9 @@ func writeResponsesWebsocketTerminalErrorWithSeqShift(
 
 	var wrote bool
 	var errClose error
-	if isOverload {
+	if coreauth.IsWebsocketAccountBusy(errMsg.Error) {
+		wrote, errClose = writer.closeWithPayloadAndCloseFrame(payload, websocket.CloseTryAgainLater, wsTryAgainLaterCloseReason)
+	} else if isOverload {
 		wrote, errClose = writer.closeWithPayloadAndCloseFrame(payload, websocket.CloseTryAgainLater, responsesWebsocketOverloadCloseReason(errMsg, payload))
 	} else {
 		wrote, errClose = writer.closeWithPayload(payload)

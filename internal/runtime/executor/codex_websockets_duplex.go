@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
@@ -855,6 +856,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 		var outputFallback [][]byte
 		// A business rejection followed by EOF with nothing outstanding stays terminal.
 		terminalBusinessRejection := false
+		idleLocked := func() bool {
+			return !responseActive && len(pending) == 0 && len(unacknowledgedSteers) == 0 &&
+				len(acceptedSteers) == 0 && len(pendingCreates) == 0 && len(consumedPayload) == 0
+		}
 		for {
 			kind, payload, errRead := readCodexWebsocketMessage(streamCtx, sess, conn, readCh)
 			if errRead != nil {
@@ -870,14 +875,22 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					if preserveClassification {
 						// HTTP business failures must retain credential/cooldown policy.
 						connectionErr = errRead
-					}
-					if lost := codexWebsocketTurnTransportError(errRead); !preserveClassification && cliproxyexecutor.IsUpstreamWebsocketTurnError(lost) {
+					} else if isCodexAccountBusyClose(errRead) {
+						cancel()
+						<-writerDone
+						metadataMu.Lock()
+						active := firstResponse || !idleLocked()
+						metadataMu.Unlock()
+						if active {
+							connectionErr = cliproxyauth.NewWebsocketAccountBusyError(auth, req.Model, time.Now())
+						}
+					} else if lost := codexWebsocketTurnTransportError(errRead); cliproxyexecutor.IsUpstreamWebsocketTurnError(lost) {
 						// Stop and join the writer first: after that nothing else is sent
 						// upstream and the outcome of every operation is known.
 						cancel()
 						<-writerDone
 						metadataMu.Lock()
-						idle := !firstResponse && !responseActive && len(pending) == 0 && len(unacknowledgedSteers) == 0 && len(acceptedSteers) == 0 && len(pendingCreates) == 0 && len(consumedPayload) == 0
+						idle := !firstResponse && idleLocked()
 						turnErr := &cliproxyexecutor.UpstreamWebsocketTurnError{Cause: errRead, Idle: idle}
 						if firstResponse || responseActive {
 							turnErr.EventID = strings.Clone(ojson.GetBytesNoCopy(current.originalPayload, "event_id").String())
@@ -918,7 +931,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 							// No running turn owns the loss: the correlated errors report it.
 							turnErr.Idle = true
 						}
-						known := terminalBusinessRejection && !responseActive && len(pending) == 0 && len(unacknowledgedSteers) == 0 && len(acceptedSteers) == 0 && len(pendingCreates) == 0 && len(consumedPayload) == 0
+						known := terminalBusinessRejection && idleLocked()
 						metadataMu.Unlock()
 						if known {
 							// Already forwarded; EOF only ends the finished operation. Drop the loss marker.

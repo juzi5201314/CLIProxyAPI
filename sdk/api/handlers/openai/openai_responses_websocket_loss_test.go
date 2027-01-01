@@ -280,6 +280,128 @@ func TestResponsesWebsocketIdleUpstreamEOFClosesDownstream(t *testing.T) {
 	}
 }
 
+func TestResponsesWebsocketUpstreamTryAgainLaterClose(t *testing.T) {
+	for _, steering := range []bool{false, true} {
+		for _, idle := range []bool{false, true} {
+			t.Run(fmt.Sprintf("steering=%t/idle=%t", steering, idle), func(t *testing.T) {
+				allowClose := make(chan struct{})
+				f := newLossFixture(t, steering, func(_ int, c *websocket.Conn, read func() []byte) {
+					read()
+					if idle {
+						_ = c.WriteMessage(websocket.TextMessage, []byte(lossCreated))
+						_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"r1","output":[]}}`))
+						select {
+						case <-allowClose:
+						case <-t.Context().Done():
+							return
+						}
+					}
+					reason := "upstream detail"
+					if idle {
+						reason = "account is busy, please retry later"
+					}
+					payload := websocket.FormatCloseMessage(websocket.CloseTryAgainLater, reason)
+					if errWrite := c.WriteControl(websocket.CloseMessage, payload, time.Time{}); errWrite != nil {
+						t.Error(errWrite)
+					}
+					read() // wait for the proxy's close reply
+				})
+				f.create("")
+				if idle {
+					f.awaitCompleted()
+					close(allowClose)
+				}
+				_ = f.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, frame, errRead := f.client.ReadMessage()
+				var closeErr *websocket.CloseError
+				if !errors.As(errRead, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater || closeErr.Text != "try again later" {
+					t.Fatalf("expected sanitized 1013, got frame=%s err=%v", frame, errRead)
+				}
+				if got := f.creates.Load(); got != 1 {
+					t.Fatalf("upstream creates=%d, want 1", got)
+				}
+			})
+		}
+	}
+}
+
+func TestResponsesWebsocketBusyAccount(t *testing.T) {
+	for _, steering := range []bool{false, true} {
+		for _, scenario := range []string{"alternative", "exhausted", "started", "continuation"} {
+			t.Run(fmt.Sprintf("steering=%t/%s", steering, scenario), func(t *testing.T) {
+				f := newLossFixture(t, steering, func(index int, c *websocket.Conn, read func() []byte) {
+					read()
+					if scenario == "alternative" && index == 2 {
+						_ = c.WriteMessage(websocket.TextMessage, []byte(lossCompleted))
+						read()
+						return
+					}
+					if scenario == "started" || scenario == "continuation" {
+						_ = c.WriteMessage(websocket.TextMessage, []byte(lossCreated))
+					}
+					if scenario == "continuation" {
+						_ = c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"r1","output":[]}}`))
+						read()
+					}
+					payload := websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "account is busy, please retry later")
+					if errWrite := c.WriteControl(websocket.CloseMessage, payload, time.Time{}); errWrite != nil {
+						t.Error(errWrite)
+					}
+					read()
+				})
+				f.create("")
+				wantConnections, wantCreates := int32(1), int32(1)
+				switch scenario {
+				case "alternative", "exhausted":
+					wantConnections, wantCreates = 2, 2
+				case "started":
+					if got := ojson.GetBytesNoCopy(f.next(), "type").String(); got != "response.created" {
+						t.Fatalf("first event = %q", got)
+					}
+				case "continuation":
+					wantCreates = 2
+					f.awaitCompleted()
+					f.create(`,"previous_response_id":"r1"`)
+				}
+				if scenario == "alternative" {
+					f.awaitCompleted()
+				} else {
+					frame := f.next()
+					if ojson.GetBytesNoCopy(frame, "type").String() != "error" || ojson.GetBytesNoCopy(frame, "status").Int() != 429 ||
+						ojson.GetBytesNoCopy(frame, "error.code").String() != "rate_limit_exceeded" || ojson.GetBytesNoCopy(frame, "error.type").String() != "rate_limit_error" ||
+						ojson.GetBytesNoCopy(frame, "headers.Retry-After").String() != "5" {
+						t.Fatalf("expected temporary 429 with retry hint, got %s", frame)
+					}
+					if _, extra, errClose := f.client.ReadMessage(); !websocket.IsCloseError(errClose, websocket.CloseTryAgainLater) {
+						t.Fatalf("expected 1013, got %s %v", extra, errClose)
+					}
+				}
+				if f.connections.Load() != wantConnections || f.creates.Load() != wantCreates {
+					t.Fatalf("connections=%d creates=%d, want %d/%d", f.connections.Load(), f.creates.Load(), wantConnections, wantCreates)
+				}
+				first, _ := f.authIDs.Load(1)
+				if second, ok := f.authIDs.Load(2); ok && first == second {
+					t.Fatal("busy credential retried")
+				}
+				key, ok := first.(string)
+				if !ok {
+					t.Fatal("missing initial upstream credential")
+				}
+				authID := "loss-" + strings.TrimPrefix(key, "Bearer ") + strings.ReplaceAll(t.Name(), "/", "-")
+				auth, ok := f.base.AuthManager.GetByID(authID)
+				if !ok {
+					t.Fatalf("missing credential %q", authID)
+				}
+				state := auth.ModelStates["loss-model"]
+				if state == nil || state.LastError == nil || state.LastError.Code != coreauth.ErrorCodeTransientRateLimit ||
+					!state.NextRetryAfter.After(time.Now()) || state.Quota.Exceeded || auth.Quota.Exceeded {
+					t.Fatalf("expected transient cooldown without quota exhaustion: %+v", state)
+				}
+			})
+		}
+	}
+}
+
 func TestResponsesWebsocketDuplexLossReportsEveryOperation(t *testing.T) {
 	steered := make(chan struct{})
 	f := newLossFixture(t, true, func(index int, c *websocket.Conn, read func() []byte) {

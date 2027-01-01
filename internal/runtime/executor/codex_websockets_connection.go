@@ -118,6 +118,25 @@ func writeCodexWebsocketRequest(ctx context.Context, sess *codexWebsocketSession
 	return errSend
 }
 
+func isCodexAccountBusyClose(err error) bool {
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseTryAgainLater {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(closeErr.Text)) {
+	case "account is busy", "account is busy, please retry later":
+		return true
+	}
+	return false
+}
+
+func codexWebsocketStreamReadError(ctx context.Context, auth *cliproxyauth.Auth, model string, err error) error {
+	if cliproxyexecutor.DownstreamWebsocket(ctx) && isCodexAccountBusyClose(err) {
+		return cliproxyauth.NewWebsocketAccountBusyError(auth, model, time.Now())
+	}
+	return mapCodexWebsocketReadError(err)
+}
+
 func mapCodexWebsocketWriteError(sess *codexWebsocketSession, conn *websocket.Conn, err error) error {
 	if err == nil || sess == nil || conn == nil {
 		return err

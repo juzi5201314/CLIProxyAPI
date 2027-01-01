@@ -41,6 +41,7 @@ const (
 	wsTimelineBodyKey                     = "WEBSOCKET_TIMELINE_OVERRIDE"
 	wsCloseReasonMaxBytes                 = 123
 	wsHTTPReplayRequiredCloseReason       = "upstream requires HTTP replay"
+	wsTryAgainLaterCloseReason            = "try again later"
 	responsesWebsocketUpstreamModeUnknown = ""
 	responsesWebsocketUpstreamModeWS      = "websocket"
 	responsesWebsocketUpstreamModeHTTP    = "http"
@@ -110,7 +111,12 @@ func websocketClosePayloadForUpstreamError(err error) (bool, []byte) {
 	code := 0
 	reason := ""
 	var closeErr *websocket.CloseError
-	if errors.As(err, &closeErr) && closeErr.Code == websocket.CloseMessageTooBig {
+	hasClose := errors.As(err, &closeErr)
+	if hasClose && closeErr.Code == websocket.CloseTryAgainLater {
+		// Preserve the retry signal without disclosing upstream account details.
+		return true, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, wsTryAgainLaterCloseReason)
+	}
+	if hasClose && closeErr.Code == websocket.CloseMessageTooBig {
 		code = closeErr.Code
 		reason = closeErr.Text
 	} else {
@@ -1457,6 +1463,12 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 						failedAuthID = executionAuthID
 					}
 					errMsg.Error = turnDisconnectState.reconcilePoolCooldownError(h, failedAuthID, errMsg.Error)
+				}
+				// A busy close cannot be replayed after output or across an incremental
+				// parent. Preserve the 429 and retry hint instead of forcing a 1012.
+				if coreauth.IsWebsocketAccountBusy(errMsg.Error) && (downstreamCommitted.Load() || requestRequiresCurrentUpstreamWebsocket) {
+					reconcileTerminalCooldown()
+					return false
 				}
 				if codexDuplexStream.Load() &&
 					!cliproxyexecutor.LocalWebsocketTurnExecuted(cliCtx) &&
