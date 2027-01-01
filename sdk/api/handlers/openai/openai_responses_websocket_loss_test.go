@@ -35,6 +35,7 @@ type lossFixture struct {
 	t           *testing.T
 	base        *handlers.BaseAPIHandler
 	client      *websocket.Conn
+	dial        func() *websocket.Conn
 	connections atomic.Int32
 	creates     atomic.Int32
 	authIDs     sync.Map
@@ -107,23 +108,25 @@ func newLossFixture(t *testing.T, steering bool, script func(index int, c *webso
 	router.GET("/v1/responses", h.ResponsesWebsocket)
 	downstream := httptest.NewServer(router)
 	t.Cleanup(downstream.Close)
-	client, resp, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(downstream.URL, "http")+"/v1/responses", header)
-	if resp != nil && resp.Body != nil {
-		defer func() {
+	f.dial = func() *websocket.Conn {
+		t.Helper()
+		client, resp, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(downstream.URL, "http")+"/v1/responses", header)
+		if resp != nil && resp.Body != nil {
 			if errClose := resp.Body.Close(); errClose != nil {
 				t.Logf("close handshake response body: %v", errClose)
 			}
-		}()
-	}
-	if errDial != nil {
-		t.Fatal(errDial)
-	}
-	t.Cleanup(func() {
-		if errClose := client.Close(); errClose != nil {
-			t.Logf("close downstream websocket: %v", errClose)
 		}
-	})
-	f.client = client
+		if errDial != nil {
+			t.Fatal(errDial)
+		}
+		t.Cleanup(func() {
+			if errClose := client.Close(); errClose != nil {
+				t.Logf("close downstream websocket: %v", errClose)
+			}
+		})
+		return client
+	}
+	f.client = f.dial()
 	return f
 }
 
@@ -235,31 +238,45 @@ func TestResponsesWebsocketUpstreamLossKeepsDownstreamOpen(t *testing.T) {
 	}
 }
 
-func TestResponsesWebsocketIdleUpstreamEOFIsSilent(t *testing.T) {
-	closed := make(chan struct{})
-	f := newLossFixture(t, false, func(index int, c *websocket.Conn, read func() []byte) {
-		read()
-		_ = c.WriteMessage(websocket.TextMessage, []byte(lossCompleted))
-		if index == 1 {
-			close(closed)
-			return
-		}
-		read()
-	})
-	f.create("")
-	f.awaitCompleted()
-	<-closed
-	// A read deadline would break the client conn for good, so silence is checked in order:
-	// awaitCompleted fails on any error frame, and a loss frame would precede the completion.
-	// The idle socket is gone: a continuation cannot resume it.
-	f.create(`,"previous_response_id":"r2"`)
-	if got := ojson.GetBytesNoCopy(f.nextError(), "error.code").String(); got != "previous_response_not_found" {
-		t.Fatalf("continuation after idle EOF = %s", got)
+func (f *lossFixture) awaitIdleClose() {
+	f.t.Helper()
+	_ = f.client.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, frame, errRead := f.client.ReadMessage()
+	if !websocket.IsCloseError(errRead, websocket.CloseServiceRestart) {
+		f.t.Fatalf("expected 1012 after the last response, got frame=%s err=%v", frame, errRead)
 	}
-	f.create("")
-	f.awaitCompleted()
-	if f.connections.Load() != 2 {
-		t.Fatalf("connections=%d, want 2", f.connections.Load())
+}
+
+func TestResponsesWebsocketIdleUpstreamEOFClosesDownstream(t *testing.T) {
+	for _, steering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("steering=%t", steering), func(t *testing.T) {
+			eof := make(chan struct{})
+			f := newLossFixture(t, steering, func(index int, c *websocket.Conn, read func() []byte) {
+				body := read()
+				if index == 2 && (ojson.GetBytesNoCopy(body, "previous_response_id").Exists() || ojson.GetBytesNoCopy(body, "input.#").Int() != 2) {
+					t.Errorf("expected full context on reconnect, got %s", body)
+				}
+				_ = c.WriteMessage(websocket.TextMessage, []byte(lossCompleted))
+				if index == 1 {
+					select {
+					case <-eof:
+					case <-t.Context().Done():
+					}
+					return
+				}
+				read()
+			})
+			f.send(`{"type":"response.create","model":"loss-model","input":[{"role":"user","content":"first"}]}`)
+			f.awaitCompleted()
+			close(eof)
+			f.awaitIdleClose() // No new request should be needed to discover the loss.
+			f.client = f.dial()
+			f.send(`{"type":"response.create","model":"loss-model","input":[{"role":"user","content":"first"},{"role":"user","content":"next"}]}`)
+			f.awaitCompleted()
+			if f.connections.Load() != 2 || f.creates.Load() != 2 {
+				t.Fatalf("connections=%d creates=%d, want one create per socket", f.connections.Load(), f.creates.Load())
+			}
+		})
 	}
 }
 
@@ -333,15 +350,15 @@ func runAcceptedSteer(t *testing.T, successor bool, failure string) {
 			}
 		}
 	}
-	// With the successor ended nothing is outstanding. A silent loss has no frame to wait
-	// for, so probe until a create completes, which can only happen on the new connection
-	// after the loss was handled. Any other error frame (such as a report for s1) fails the
-	// test. A probe caught by the loss is reported with its own event_id, which
-	// awaitProbeCompleted accepts; s1 was removed by the reader before it read the EOF.
+	// A finished successor must be delivered before the close, without a second error for s1.
 	if failure != "" {
 		f.nextError() // the successor's own failure, not a loss report
 	} else if successor {
 		f.awaitCompleted()
+	}
+	if successor {
+		f.awaitIdleClose()
+		return
 	}
 	f.awaitProbeCompleted()
 }
@@ -355,7 +372,7 @@ func TestResponsesWebsocketDuplexLossAcceptedSteer(t *testing.T) {
 	}
 }
 
-// An id-less error ends the successor; the idle EOF that follows must stay silent.
+// An id-less error ends the successor; EOF must close without a duplicate loss report.
 func TestResponsesWebsocketDuplexLossSuccessorFailedWithoutID(t *testing.T) {
 	runAcceptedSteer(t, true, `{"type":"error","status":500,"error":{"type":"server_error","message":"boom"}}`)
 }
@@ -410,7 +427,7 @@ func TestResponsesWebsocketDuplexLossBetweenTurnsReportsOnce(t *testing.T) {
 
 // A create refused by the per-turn authorizer is answered locally. The EOF that follows is
 // an idle loss: the refused create is not an unsent operation.
-func TestResponsesWebsocketDuplexLossAfterRefusedCreateIsSilent(t *testing.T) {
+func TestResponsesWebsocketDuplexLossAfterRefusedCreateClosesWithoutExtraError(t *testing.T) {
 	provider := &revocableWebsocketAccessProvider{}
 	eof := make(chan struct{})
 	f := newLossFixture(t, true, func(index int, c *websocket.Conn, read func() []byte) {
@@ -432,7 +449,7 @@ func TestResponsesWebsocketDuplexLossAfterRefusedCreateIsSilent(t *testing.T) {
 	}
 	provider.revoked.Store(false)
 	close(eof)
-	f.awaitProbeCompleted() // fails on a not-sent report for c2
+	f.awaitIdleClose() // fails on a not-sent report for c2
 }
 
 type turn2BarrierModelRouterHost struct {

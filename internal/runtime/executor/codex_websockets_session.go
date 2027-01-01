@@ -58,8 +58,8 @@ type codexWebsocketSession struct {
 	reqMu sync.Mutex
 
 	connMu sync.Mutex
-	// recoverTransport (under connMu): the current turn belongs to a downstream websocket,
-	// so a transport loss ends the turn but not the downstream socket.
+	// recoverTransport (under connMu): let the downstream handler distinguish
+	// an active turn loss from an idle disconnect after terminal delivery.
 	recoverTransport          bool
 	turnContext               context.Context // attempt context of the current turn
 	conn                      *websocket.Conn
@@ -769,7 +769,7 @@ func (s *codexWebsocketSession) notifyUpstreamDisconnect(err error) {
 		return
 	}
 	if cliproxyexecutor.IsUpstreamWebsocketTurnError(err) {
-		// The active turn reports it; an idle loss ends no turn and keeps the downstream socket.
+		// The stream or its idle loss signal owns delivery. Never race the final write.
 		return
 	}
 	s.upstreamDisconnectOnce.Do(func() {

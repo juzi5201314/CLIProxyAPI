@@ -30,8 +30,8 @@ func IsUpstreamWebsocketReplayRequired(err error) bool {
 	return errors.As(err, &replayErr)
 }
 
-// UpstreamWebsocketTurnError ends one downstream websocket turn after the upstream
-// websocket was lost. The downstream socket stays open and the turn is never replayed.
+// UpstreamWebsocketTurnError reports a lost upstream websocket. An active turn
+// is never replayed. An idle loss with no outstanding operations ends the socket.
 // Cause is kept for logging and is never sent to the client.
 type UpstreamWebsocketTurnError struct {
 	Cause error
@@ -41,7 +41,7 @@ type UpstreamWebsocketTurnError struct {
 	// NotSent marks an operation that was never written upstream.
 	NotSent bool
 	EventID string
-	// Idle marks a loss with no running turn: only Abandoned is reported, if anything.
+	// Idle marks a loss with no running turn. Only Abandoned needs an error frame.
 	Idle bool
 	// Abandoned lists the other operations that lose their outcome with this turn.
 	Abandoned []*UpstreamWebsocketTurnError
@@ -89,6 +89,7 @@ func InheritedWebsocketInstructions(ctx context.Context) string {
 type websocketInputLossState struct {
 	epoch        *atomic.Uint64
 	messageEpoch uint64
+	lost         chan struct{}
 }
 
 type websocketInputLossContextKey struct{}
@@ -103,16 +104,33 @@ func WithWebsocketInputEpoch(ctx context.Context, epoch *atomic.Uint64, messageE
 	return context.WithValue(ctx, websocketInputLossContextKey{}, websocketInputLossState{
 		epoch:        epoch,
 		messageEpoch: messageEpoch,
+		lost:         make(chan struct{}, 1),
 	})
 }
 
-// NotifyWebsocketInputLoss advances the session's loss epoch if present.
+// WebsocketInputLossSignal wakes the idle downstream handler when the upstream
+// backing this turn is lost. A later turn has its own signal, so reconnecting
+// cannot inherit a pending notification from an earlier attempt.
+func WebsocketInputLossSignal(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(websocketInputLossContextKey{}).(websocketInputLossState)
+	return state.lost
+}
+
+// NotifyWebsocketInputLoss advances the session's loss epoch and wakes the
+// handler without waiting for it to finish delivering a terminal response.
 func NotifyWebsocketInputLoss(ctx context.Context) {
 	if ctx == nil {
 		return
 	}
 	if state, ok := ctx.Value(websocketInputLossContextKey{}).(websocketInputLossState); ok && state.epoch != nil {
 		state.epoch.Add(1)
+		select {
+		case state.lost <- struct{}{}:
+		default:
+		}
 	}
 }
 

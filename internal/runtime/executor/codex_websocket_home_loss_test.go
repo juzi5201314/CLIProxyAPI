@@ -82,6 +82,7 @@ type homeLossFixture struct {
 	registry       *executionregistry.Registry
 	barrier        *completedWriteBarrierListener
 	client         *websocket.Conn
+	url            string
 	firstReleased  chan struct{}
 	handlerDone    chan struct{}
 	proceeded      bool
@@ -89,7 +90,7 @@ type homeLossFixture struct {
 
 func newHomeLossFixture(t *testing.T) *homeLossFixture {
 	t.Helper()
-	f := &homeLossFixture{firstReleased: make(chan struct{}), handlerDone: make(chan struct{})}
+	f := &homeLossFixture{firstReleased: make(chan struct{}), handlerDone: make(chan struct{}, 2)}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, errUpgrade := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if errUpgrade != nil {
@@ -149,7 +150,10 @@ func newHomeLossFixture(t *testing.T) *homeLossFixture {
 
 	h := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, f.manager))
 	router := gin.New()
-	router.GET("/v1/responses", func(c *gin.Context) { defer close(f.handlerDone); h.ResponsesWebsocket(c) })
+	router.GET("/v1/responses", func(c *gin.Context) {
+		h.ResponsesWebsocket(c)
+		f.handlerDone <- struct{}{}
+	})
 	server := httptest.NewUnstartedServer(router)
 	f.barrier = &completedWriteBarrierListener{Listener: server.Listener, held: make(chan struct{}), proceed: make(chan struct{})}
 	f.barrier.armed.Store(true)
@@ -162,7 +166,14 @@ func newHomeLossFixture(t *testing.T) *homeLossFixture {
 		}
 	})
 
-	client, response, errDial := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/v1/responses", nil)
+	f.url = "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses"
+	f.connect(t)
+	return f
+}
+
+func (f *homeLossFixture) connect(t *testing.T) {
+	t.Helper()
+	client, response, errDial := websocket.DefaultDialer.Dial(f.url, nil)
 	if response != nil && response.Body != nil {
 		defer func() {
 			if errClose := response.Body.Close(); errClose != nil {
@@ -182,7 +193,6 @@ func newHomeLossFixture(t *testing.T) *homeLossFixture {
 		t.Fatal(errDeadline)
 	}
 	f.client = client
-	return f
 }
 
 func (f *homeLossFixture) send(t *testing.T, raw string) {
@@ -232,16 +242,20 @@ func (f *homeLossFixture) finish(t *testing.T) {
 }
 
 // An upstream EOF after response.completed releases the Home selection while the turn's result is
-// still being delivered. That release must not cancel the delivering attempt, which made the
-// conductor replay the finished create on a new connection, and must keep the credential pinned so
-// a continuation returns 409 and a fresh full create reconnects on the same credential.
+// still being delivered. Deliver the completion before asking the client to reconnect; never
+// replay the finished create or transfer the old socket's continuation to a fresh selection.
 func TestCodexHomeUpstreamLossDoesNotReplay(t *testing.T) {
 	f := newHomeLossFixture(t)
 	f.holdUntilReleased(t)
 	if f.dispatcher.calls.Load() != 1 || f.creates.Load() != 1 || f.dials.Load() != 1 {
 		t.Fatalf("finished create was replayed: dispatch=%d creates=%d dials=%d", f.dispatcher.calls.Load(), f.creates.Load(), f.dials.Load())
 	}
-
+	_, frame, errRead := f.client.ReadMessage()
+	if !websocket.IsCloseError(errRead, websocket.CloseServiceRestart) {
+		t.Fatalf("expected 1012 after completion, got frame=%s err=%v", frame, errRead)
+	}
+	waitHomeLossSignal(t, f.handlerDone, "first downstream handler")
+	f.connect(t)
 	f.send(t, `{"type":"response.create","model":"model-a","previous_response_id":"old","input":[{"role":"user","content":"follow up"}]}`)
 	errFrame := f.read(t, "error")
 	if got := ojson.GetBytes(errFrame, "error.code").String(); got != "previous_response_not_found" {
@@ -278,8 +292,8 @@ func TestCodexHomeUpstreamLossDoesNotReplay(t *testing.T) {
 	if got := ojson.GetBytes(completed, "response.id").String(); got != "new" {
 		t.Fatalf("reconnected response id = %q, want new (%s)", got, completed)
 	}
-	if got, _ := f.dispatcher.pinnedAuthID.Load().(string); got != "accounted-websocket-auth" {
-		t.Fatalf("reconnect pinnedAuthID = %q, want accounted-websocket-auth", got)
+	if got, _ := f.dispatcher.pinnedAuthID.Load().(string); got != "" {
+		t.Fatalf("fresh socket inherited previous socket's pin: %q", got)
 	}
 	if f.dispatcher.calls.Load() != 2 || f.creates.Load() != 2 || f.dials.Load() != 2 {
 		t.Fatalf("reconnect counts: dispatch=%d creates=%d dials=%d, want 2/2/2", f.dispatcher.calls.Load(), f.creates.Load(), f.dials.Load())

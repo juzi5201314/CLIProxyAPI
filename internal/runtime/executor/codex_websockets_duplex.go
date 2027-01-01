@@ -1184,6 +1184,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 				terminalBusinessRejection = false
 				metadataMu.Lock()
+				// A terminal-only response also settles the initial create. Otherwise
+				// an idle EOF looks like a lost request even after completion.
+				if firstResponse && len(pending) == 1 && pending[0] == initial {
+					firstResponse = false
+					pending = pending[1:]
+				}
 				responseActive = false
 				automaticActive = false
 				terminalDeliveryPending = true

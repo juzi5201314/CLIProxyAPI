@@ -387,6 +387,14 @@ func (w *responsesWebsocketWriter) closeWithCloseFrame(closeCode int, closeReaso
 	return true, errClose
 }
 
+// The next turn needs a new socket and full input, not a retry of the finished turn.
+func (w *responsesWebsocketWriter) closeForIdleUpstreamLoss() {
+	_, errClose := w.closeWithCloseFrame(websocket.CloseServiceRestart, "upstream websocket lost; reconnect with full input")
+	if errClose != nil && !isWebsocketConnectionClosedError(errClose) {
+		log.Debugf("responses websocket: idle upstream loss close failed: %v", errClose)
+	}
+}
+
 func (w *responsesWebsocketWriter) closeWithPayload(payload []byte) (bool, error) {
 	return w.closeWithPayloadAndCloseFrame(payload, 0, "")
 }
@@ -838,6 +846,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	}()
 
 	var lastRequest []byte
+	var idleLoss <-chan struct{}
 	lastResponseOutput := []byte("[]")
 	var observedCompaction responsesWebsocketObservedCompactionState
 	lastResponseID := ""
@@ -916,6 +925,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		var msgEpoch uint64
 		var errReadMessage error
 		select {
+		case <-idleLoss:
+			writer.closeForIdleUpstreamLoss()
+			return
 		case message, ok := <-input:
 			if !ok {
 				errReadMessage = context.Cause(socketCtx)
@@ -1552,6 +1564,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				return
 			}
 			if forwardErrMsg != nil && cliproxyexecutor.IsUpstreamWebsocketTurnError(forwardErrMsg.Error) {
+				idleLoss = nil
 				if lossWriteErr != nil {
 					wsTerminateErr = lossWriteErr
 					return
@@ -1621,7 +1634,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		}
 		localCompactionBoundary = localTurnExecuted
 		upstreamMode = attemptedUpstreamMode
+		idleLoss = nil
 		if upstreamMode == responsesWebsocketUpstreamModeWS {
+			// Arm only after delivery: EOF can race the final downstream write.
+			// Active losses are handled by the turn, never by the idle waiter.
+			idleLoss = cliproxyexecutor.WebsocketInputLossSignal(cliCtx)
 			upstreamWebsocketAuthID = lastAttemptedAuthID
 			if lastAttemptedAuthID != "" {
 				rememberPinnedAuth(lastAttemptedAuthID, modelName)

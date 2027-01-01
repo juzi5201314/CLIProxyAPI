@@ -107,6 +107,14 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 
 	// handleErr ends the turn on a terminal stream error (non-nil errMsg).
 	handleErr := func(errMsg *interfaces.ErrorMessage) ([]byte, string, []string, *interfaces.ErrorMessage, error) {
+		// Duplex streams span turns. Only a loss with no outstanding operations
+		// can be closed here without sending a correlated error first.
+		var loss *cliproxyexecutor.UpstreamWebsocketTurnError
+		if errors.As(errMsg.Error, &loss) && loss.Idle && len(loss.Abandoned) == 0 {
+			writer.closeForIdleUpstreamLoss()
+			cancel(nil)
+			return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), nil, websocket.ErrCloseSent
+		}
 		// Claude can repeat the refusal explanation in a trailing request fault.
 		if completed && clienterror.IsClaudePolicyRefusalError(errMsg.Error) {
 			errMsg = sanitizeResponsesStreamErrorMessage(errMsg)
