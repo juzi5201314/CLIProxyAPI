@@ -19,11 +19,49 @@ const (
 	requestCompressionMinBytes   = 1024
 	requestCompressionPeekLimit  = 16 << 10
 	requestCompressionDrainLimit = 64 << 10
+	// Cap the request zstd window at 1 MiB with lower encoder memory (matching
+	// response_compression.go). The default 8 MiB window pins ~18 MB per
+	// concurrent encoder state, whereas 1 MiB cuts steady-state heap by ~8x
+	// with negligible compression-ratio loss on API JSON payloads.
+	requestZstdWindowSize = 1 << 20
 )
 
 var (
-	requestZstdEncoderOnce sync.Once
-	requestZstdEncoder     *zstd.Encoder
+	// Separate sync.Pools keep block EncodeAll state (e.encoders) and streaming
+	// Reset/WriteTo state (e.state) independent so each pooled encoder allocates
+	// only one internal match-finder state (~2 MB) and idle encoders are
+	// reclaimable by GC.
+	requestZstdBlockEncoderPool = sync.Pool{
+		New: func() any {
+			enc, err := zstd.NewWriter(
+				nil,
+				zstd.WithEncoderLevel(zstd.SpeedDefault),
+				zstd.WithEncoderConcurrency(1),
+				zstd.WithWindowSize(requestZstdWindowSize),
+				zstd.WithLowerEncoderMem(true),
+			)
+			if err != nil {
+				return nil
+			}
+			return enc
+		},
+	}
+
+	requestZstdStreamWriterPool = sync.Pool{
+		New: func() any {
+			enc, err := zstd.NewWriter(
+				nil,
+				zstd.WithEncoderLevel(zstd.SpeedDefault),
+				zstd.WithEncoderConcurrency(1),
+				zstd.WithWindowSize(requestZstdWindowSize),
+				zstd.WithLowerEncoderMem(true),
+			)
+			if err != nil {
+				return nil
+			}
+			return enc
+		},
+	}
 
 	requestGzipWriterPool = sync.Pool{
 		New: func() any {
@@ -36,14 +74,32 @@ var (
 	}
 )
 
-func getRequestZstdEncoder() *zstd.Encoder {
-	requestZstdEncoderOnce.Do(func() {
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-		if err == nil {
-			requestZstdEncoder = enc
-		}
-	})
-	return requestZstdEncoder
+// CompressZstdWriterTo compresses w with a pooled low-memory zstd streaming
+// writer and returns the compressed bytes when compression reduces payload size.
+func CompressZstdWriterTo(w io.WriterTo, uncompressedLen int) ([]byte, bool, error) {
+	if w == nil || uncompressedLen <= 0 {
+		return nil, false, nil
+	}
+	enc, _ := requestZstdStreamWriterPool.Get().(*zstd.Encoder)
+	if enc == nil {
+		return nil, false, nil
+	}
+	var compressedBuf bytes.Buffer
+	if uncompressedLen > 0 {
+		compressedBuf.Grow(uncompressedLen / 2)
+	}
+	enc.Reset(&compressedBuf)
+	_, errWrite := w.WriteTo(enc)
+	errClose := enc.Close()
+	enc.Reset(io.Discard)
+	requestZstdStreamWriterPool.Put(enc)
+	if errClose != nil {
+		return nil, false, errClose
+	}
+	if errWrite != nil || compressedBuf.Len() == 0 || compressedBuf.Len() >= uncompressedLen {
+		return nil, false, nil
+	}
+	return compressedBuf.Bytes(), true, nil
 }
 
 func compressRequestBody(raw []byte, encoding string) ([]byte, bool) {
@@ -52,11 +108,12 @@ func compressRequestBody(raw []byte, encoding string) ([]byte, bool) {
 	}
 	switch encoding {
 	case cliproxyauth.RequestCompressionZstd:
-		enc := getRequestZstdEncoder()
+		enc, _ := requestZstdBlockEncoderPool.Get().(*zstd.Encoder)
 		if enc == nil {
 			return nil, false
 		}
 		compressed := enc.EncodeAll(raw, make([]byte, 0, len(raw)/2))
+		requestZstdBlockEncoderPool.Put(enc)
 		if len(compressed) == 0 || len(compressed) >= len(raw) {
 			return nil, false
 		}

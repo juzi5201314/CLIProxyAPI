@@ -15,7 +15,6 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
-	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpfetch"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
@@ -371,16 +370,11 @@ func (e *CodexExecutor) finalizeCodexHTTPDoc(ctx context.Context, from sdktransl
 		plainLen >= e.cfg.Codex.RequestCompressionMinBytes() {
 		parsedURL, errParse := neturl.Parse(url)
 		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
-			var compressedBuf bytes.Buffer
-			encoder, errNewWriter := zstd.NewWriter(&compressedBuf, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-			if errNewWriter == nil {
-				_, errWrite := doc.WriteTo(encoder)
-				errClose := encoder.Close()
-				if errClose != nil {
-					log.Errorf("codex executor: close request encoder error: %v", errClose)
-				} else if errWrite == nil && compressedBuf.Len() < plainLen {
-					compressedBody = compressedBuf.Bytes()
-				}
+			compressed, okCompressed, errClose := helps.CompressZstdWriterTo(doc, plainLen)
+			if errClose != nil {
+				log.Errorf("codex executor: close request encoder error: %v", errClose)
+			} else if okCompressed {
+				compressedBody = compressed
 			}
 		}
 	}

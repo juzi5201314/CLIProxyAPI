@@ -602,3 +602,35 @@ func TestRequestCompressionForcedModesAndEligibility(t *testing.T) {
 		t.Fatalf("pre-compressed tb = %+v, want zstd raw=%d wire=%d", tb, len(payload), len(preCompressed))
 	}
 }
+
+func TestCompressZstdWriterToRoundTripAndGates(t *testing.T) {
+	payload := largeJSONPayload(64 << 10)
+	compressed, ok, err := CompressZstdWriterTo(bytes.NewReader(payload), len(payload))
+	if err != nil || !ok {
+		t.Fatalf("CompressZstdWriterTo() = (len=%d, ok=%v, err=%v), want ok=true err=nil", len(compressed), ok, err)
+	}
+	if len(compressed) >= len(payload) {
+		t.Fatalf("compressed len=%d >= raw len=%d", len(compressed), len(payload))
+	}
+	dec, errDec := zstd.NewReader(bytes.NewReader(compressed))
+	if errDec != nil {
+		t.Fatalf("zstd.NewReader: %v", errDec)
+	}
+	defer dec.Close()
+	decoded, errRead := io.ReadAll(dec)
+	if errRead != nil || !bytes.Equal(decoded, payload) {
+		t.Fatalf("zstd decode mismatch: err=%v len=%d want=%d", errRead, len(decoded), len(payload))
+	}
+
+	// Nil writer, zero length, and incompressible tiny body should skip compression cleanly.
+	if _, okNil, errNil := CompressZstdWriterTo(nil, 1024); okNil || errNil != nil {
+		t.Fatalf("nil writer = (%v, %v), want (false, nil)", okNil, errNil)
+	}
+	if _, okZero, errZero := CompressZstdWriterTo(bytes.NewReader(payload), 0); okZero || errZero != nil {
+		t.Fatalf("zero len = (%v, %v), want (false, nil)", okZero, errZero)
+	}
+	tiny := []byte(`{}`)
+	if _, okTiny, errTiny := CompressZstdWriterTo(bytes.NewReader(tiny), len(tiny)); okTiny || errTiny != nil {
+		t.Fatalf("incompressible tiny = (%v, %v), want (false, nil)", okTiny, errTiny)
+	}
+}
