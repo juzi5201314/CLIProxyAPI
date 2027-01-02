@@ -51,6 +51,7 @@ type ResponseWriterWrapper struct {
 	ginContext          *gin.Context                // ginContext holds the Gin request context for mid-stream error inspection.
 	statusCode          int                         // statusCode stores the HTTP status code of the response.
 	headers             map[string][]string         // headers stores the response headers.
+	headersCommitted    bool                        // headersCommitted avoids re-cloning immutable response headers on every chunk write.
 	logOnErrorOnly      bool                        // logOnErrorOnly enables logging only when an error response is detected.
 	deferredAPICapture  *logging.DeferredAPICapture // deferredAPICapture retains bounded upstream request/response attempts for error logs.
 	hijacked            bool                        // hijacked reports whether the underlying connection was hijacked.
@@ -101,12 +102,15 @@ func NewResponseWriterWrapper(w gin.ResponseWriter, logger logging.RequestLogger
 // handling logging operations subsequently.
 func (w *ResponseWriterWrapper) Write(data []byte) (int, error) {
 	w.closeConnectionIfRequestBodyUnconsumed(w.effectiveStatusCode())
-	// Ensure headers are captured before first write
-	// This is critical because Write() may trigger WriteHeader() internally
-	w.ensureHeadersCaptured()
 
 	// CRITICAL: Write to client first (zero latency)
 	n, err := w.ResponseWriter.Write(data)
+	if !w.headersCommitted {
+		w.captureCurrentHeaders()
+		if w.ResponseWriter.Written() {
+			w.headersCommitted = true
+		}
+	}
 
 	// THEN: Handle logging based on response type
 	if w.isStreaming && w.chunkChannel != nil {
@@ -191,10 +195,15 @@ func (w *ResponseWriterWrapper) shouldBufferResponseBody() bool {
 // bypass Write() and would be missing from request logs.
 func (w *ResponseWriterWrapper) WriteString(data string) (int, error) {
 	w.closeConnectionIfRequestBodyUnconsumed(w.effectiveStatusCode())
-	w.ensureHeadersCaptured()
 
 	// CRITICAL: Write to client first (zero latency)
 	n, err := w.ResponseWriter.WriteString(data)
+	if !w.headersCommitted {
+		w.captureCurrentHeaders()
+		if w.ResponseWriter.Written() {
+			w.headersCommitted = true
+		}
+	}
 
 	// THEN: Capture for logging
 	if w.isStreaming && w.chunkChannel != nil {
@@ -271,11 +280,12 @@ func (w *ResponseWriterWrapper) WriteHeader(statusCode int) {
 	w.ResponseWriter.WriteHeader(statusCode)
 }
 
-// ensureHeadersCaptured is a helper function to make sure response headers are captured.
-// It is safe to call this method multiple times; it will always refresh the headers
-// with the latest state from the underlying ResponseWriter.
+// ensureHeadersCaptured captures response headers if they have not already been
+// committed on the wire.
 func (w *ResponseWriterWrapper) ensureHeadersCaptured() {
-	// Always capture the current headers to ensure we have the latest state
+	if w.headersCommitted {
+		return
+	}
 	w.captureCurrentHeaders()
 }
 

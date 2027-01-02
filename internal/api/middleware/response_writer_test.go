@@ -641,3 +641,41 @@ func TestFinalizeLogsUnrouted404WhenUpstreamEvidenceOrPanicExists(t *testing.T) 
 		}
 	})
 }
+
+func TestResponseWriterWrapperCapturesHeadersOnceAfterCommit(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+
+	wrapper := NewResponseWriterWrapper(c.Writer, &testRequestLogger{enabled: false}, &RequestInfo{
+		URL:    "/v1/responses",
+		Method: http.MethodPost,
+	})
+	wrapper.Header().Set("Content-Type", "text/event-stream")
+	wrapper.Header().Set("X-Initial", "1")
+	wrapper.WriteHeader(http.StatusOK)
+	// Headers added after WriteHeader but before first Write must still be captured.
+	wrapper.Header().Set("X-Before-First-Write", "2")
+
+	chunk := []byte("data: {\"delta\":\"a\"}\n\n")
+	if _, err := wrapper.Write(chunk); err != nil {
+		t.Fatalf("first Write: %v", err)
+	}
+	if !wrapper.headersCommitted {
+		t.Fatal("expected headersCommitted = true after first Write")
+	}
+	if got := wrapper.headers["X-Initial"]; len(got) != 1 || got[0] != "1" {
+		t.Fatalf("X-Initial = %v, want [1]", got)
+	}
+	if got := wrapper.headers["X-Before-First-Write"]; len(got) != 1 || got[0] != "2" {
+		t.Fatalf("X-Before-First-Write = %v, want [2]", got)
+	}
+
+	// Subsequent streaming writes must not re-clone the response header map.
+	allocs := testing.AllocsPerRun(50, func() {
+		_, _ = wrapper.Write(chunk)
+	})
+	if allocs > 0 {
+		t.Fatalf("subsequent streaming Write allocated %.1f allocs/op, want 0", allocs)
+	}
+}
