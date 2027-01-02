@@ -975,25 +975,16 @@ func (a *executorAdapter) executorResponseTranslationAvailable(from, to sdktrans
 	if sdktranslator.HasResponseTransformer(to, from) {
 		return true
 	}
-	return a != nil && a.host.hasResponseTranslator()
+	return a != nil && a.host.HasActiveResponseTranslatorFor(from, to)
 }
 
-func (h *Host) hasResponseTranslator() bool {
-	for _, record := range h.activeRecords() {
-		if h.isPluginFused(record.id) || record.plugin.Capabilities.ResponseTranslator == nil {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// hasResponseTranslationHooks reports whether any active plugin can rewrite a
-// streaming response through the translator registry hooks (before/after
-// normalizers or a response translator). When none exists, a same-format
-// stream without a registered native translator is forwarded unchanged instead
-// of entering TranslateStream only to fall back to the original payload.
-func (h *Host) hasResponseTranslationHooks() bool {
+// hasResponseTranslationHooksFor reports whether any active plugin can rewrite a
+// streaming response for (from, to) through the translator registry hooks
+// (before/after normalizers or a response translator). When none exists, a
+// same-format stream without a registered native translator is forwarded
+// unchanged instead of entering TranslateStream only to fall back to the
+// original payload.
+func (h *Host) hasResponseTranslationHooksFor(from, to sdktranslator.Format) bool {
 	if h == nil {
 		return false
 	}
@@ -1001,8 +992,9 @@ func (h *Host) hasResponseTranslationHooks() bool {
 		if h.isPluginFused(record.id) {
 			continue
 		}
-		caps := record.plugin.Capabilities
-		if caps.ResponseTranslator != nil || caps.ResponseBeforeTranslator != nil || caps.ResponseAfterTranslator != nil {
+		if recordMatchesResponseTranslator(record.plugin, from, to) ||
+			recordMatchesResponseBefore(record.plugin, from, to) ||
+			recordMatchesResponseAfter(record.plugin, from, to) {
 			return true
 		}
 	}
@@ -1071,7 +1063,7 @@ func (a *executorAdapter) translateExecutorStreamChunks(ctx context.Context, pre
 	sameFormat := prepared.outputFormat == prepared.requestedFormat
 	// Responses always enters translation so its usage-details normalization
 	// in translateExecutorStreamPayload keeps running for same-format streams.
-	if sameFormat && prepared.requestedFormat != sdktranslator.FormatOpenAIResponse && !sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) && !a.host.hasResponseTranslationHooks() {
+	if sameFormat && prepared.requestedFormat != sdktranslator.FormatOpenAIResponse && !sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) && !a.host.hasResponseTranslationHooksFor(prepared.outputFormat, prepared.requestedFormat) {
 		return in
 	}
 	if ctx == nil {

@@ -124,6 +124,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -286,15 +287,28 @@ func (c *dynamicLibraryClient) Call(ctx context.Context, method string, request 
 		}
 	}
 
-	cMethod := C.CString(method)
-	defer C.free(unsafe.Pointer(cMethod))
-	var cRequest unsafe.Pointer
+	// Pass Go byte slices directly across the C ABI (matching loader_windows.go):
+	// both methodBuf and request contain no Go pointers, cgo pins arguments for the
+	// duration of the synchronous call, and this avoids glibc malloc/mmap+munmap
+	// page-fault storms on multi-megabyte ABI v1 JSON payloads.
+	var methodStack [64]byte
+	var cMethod *C.char
+	if len(method) < len(methodStack) {
+		copy(methodStack[:], method)
+		methodStack[len(method)] = 0
+		cMethod = (*C.char)(unsafe.Pointer(&methodStack[0]))
+	} else {
+		cMethod = C.CString(method)
+		defer C.free(unsafe.Pointer(cMethod))
+	}
+	var cRequest *C.uint8_t
 	if len(request) > 0 {
-		cRequest = C.CBytes(request)
-		defer C.free(cRequest)
+		cRequest = (*C.uint8_t)(unsafe.Pointer(&request[0]))
 	}
 	var response C.cliproxy_buffer
-	rc := C.cliproxy_call_plugin(c.api.call, cMethod, (*C.uint8_t)(cRequest), C.size_t(len(request)), &response)
+	rc := C.cliproxy_call_plugin(c.api.call, cMethod, cRequest, C.size_t(len(request)), &response)
+	runtime.KeepAlive(request)
+	runtime.KeepAlive(&methodStack)
 	var out []byte
 	if response.ptr != nil && response.len > 0 {
 		out = C.GoBytes(response.ptr, C.int(response.len))

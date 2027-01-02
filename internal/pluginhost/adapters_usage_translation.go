@@ -16,6 +16,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -928,6 +929,133 @@ func (h *Host) HasActiveResponseAfterNormalizer() bool {
 	})
 }
 
+func normalizeCapabilityFormatList(formats []string) []string {
+	if len(formats) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(formats))
+	for _, raw := range formats {
+		normalized := strings.ToLower(strings.TrimSpace(raw))
+		if normalized == "" {
+			continue
+		}
+		dup := false
+		for _, existing := range out {
+			if existing == normalized {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, normalized)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func responseFormatListMatches(allowed []string, format sdktranslator.Format) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	target := strings.TrimSpace(format.String())
+	for _, candidate := range allowed {
+		if strings.EqualFold(strings.TrimSpace(candidate), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordMatchesResponseBefore(plugin pluginapi.Plugin, from, to sdktranslator.Format) bool {
+	if plugin.Capabilities.ResponseBeforeTranslator == nil {
+		return false
+	}
+	if plugin.SchemaVersion < pluginabi.SchemaVersionResponseTransformScope {
+		return true
+	}
+	return responseFormatListMatches(plugin.Capabilities.ResponseBeforeTranslatorFromFormats, from) &&
+		responseFormatListMatches(plugin.Capabilities.ResponseBeforeTranslatorToFormats, to)
+}
+
+func recordMatchesResponseTranslator(plugin pluginapi.Plugin, from, to sdktranslator.Format) bool {
+	if plugin.Capabilities.ResponseTranslator == nil {
+		return false
+	}
+	if plugin.SchemaVersion < pluginabi.SchemaVersionResponseTransformScope {
+		return true
+	}
+	return responseFormatListMatches(plugin.Capabilities.ResponseTranslatorFromFormats, from) &&
+		responseFormatListMatches(plugin.Capabilities.ResponseTranslatorToFormats, to)
+}
+
+func recordMatchesResponseAfter(plugin pluginapi.Plugin, from, to sdktranslator.Format) bool {
+	if plugin.Capabilities.ResponseAfterTranslator == nil {
+		return false
+	}
+	if plugin.SchemaVersion < pluginabi.SchemaVersionResponseTransformScope {
+		return true
+	}
+	return responseFormatListMatches(plugin.Capabilities.ResponseAfterTranslatorFromFormats, from) &&
+		responseFormatListMatches(plugin.Capabilities.ResponseAfterTranslatorToFormats, to)
+}
+
+func responseTransformOmitsRequestBodies(plugin pluginapi.Plugin, omit bool) bool {
+	return plugin.SchemaVersion >= pluginabi.SchemaVersionResponseTransformScope && omit
+}
+
+func (h *Host) hasActivePluginRecord(match func(pluginapi.Plugin) bool) bool {
+	if h == nil || match == nil {
+		return false
+	}
+	precheckSnap := h.Snapshot()
+	if precheckSnap == nil || len(precheckSnap.records) == 0 {
+		return false
+	}
+	hasCandidate := false
+	for _, record := range precheckSnap.records {
+		if match(record.plugin) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	currentSnap := h.Snapshot()
+	if currentSnap == nil || len(currentSnap.records) == 0 {
+		return false
+	}
+	for _, record := range currentSnap.records {
+		if match(record.plugin) && h.recordCurrentLocked(record) && !h.isPluginFusedLocked(record.id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Host) HasActiveResponseBeforeNormalizerFor(from, to sdktranslator.Format) bool {
+	return h.hasActivePluginRecord(func(plugin pluginapi.Plugin) bool {
+		return recordMatchesResponseBefore(plugin, from, to)
+	})
+}
+
+func (h *Host) HasActiveResponseTranslatorFor(from, to sdktranslator.Format) bool {
+	return h.hasActivePluginRecord(func(plugin pluginapi.Plugin) bool {
+		return recordMatchesResponseTranslator(plugin, from, to)
+	})
+}
+
+func (h *Host) HasActiveResponseAfterNormalizerFor(from, to sdktranslator.Format) bool {
+	return h.hasActivePluginRecord(func(plugin pluginapi.Plugin) bool {
+		return recordMatchesResponseAfter(plugin, from, to)
+	})
+}
+
 func (h *Host) NormalizeRequest(ctx context.Context, from, to sdktranslator.Format, model string, body []byte, stream bool) []byte {
 	current := body
 	for _, record := range h.activeRecords() {
@@ -957,10 +1085,14 @@ func (h *Host) NormalizeResponseBefore(ctx context.Context, from, to sdktranslat
 	current := body
 	for _, record := range h.activeRecords() {
 		normalizer := record.plugin.Capabilities.ResponseBeforeTranslator
-		if h.isPluginFused(record.id) || normalizer == nil {
+		if h.isPluginFused(record.id) || !recordMatchesResponseBefore(record.plugin, from, to) {
 			continue
 		}
-		if normalized, ok := h.callResponseNormalizer(ctx, record, "ResponseBeforeTranslator.NormalizeResponse", normalizer, from, to, model, originalRequestRawJSON, requestRawJSON, current, stream); ok {
+		origReq, transReq := originalRequestRawJSON, requestRawJSON
+		if responseTransformOmitsRequestBodies(record.plugin, record.plugin.Capabilities.ResponseBeforeTranslatorOmitRequestBodies) {
+			origReq, transReq = nil, nil
+		}
+		if normalized, ok := h.callResponseNormalizer(ctx, record, "ResponseBeforeTranslator.NormalizeResponse", normalizer, from, to, model, origReq, transReq, current, stream); ok {
 			current = normalized
 		}
 	}
@@ -970,10 +1102,14 @@ func (h *Host) NormalizeResponseBefore(ctx context.Context, from, to sdktranslat
 func (h *Host) TranslateResponse(ctx context.Context, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) ([]byte, bool) {
 	for _, record := range h.activeRecords() {
 		translator := record.plugin.Capabilities.ResponseTranslator
-		if h.isPluginFused(record.id) || translator == nil {
+		if h.isPluginFused(record.id) || !recordMatchesResponseTranslator(record.plugin, from, to) {
 			continue
 		}
-		if translated, ok := h.callResponseTranslator(ctx, record, translator, from, to, model, originalRequestRawJSON, requestRawJSON, body, stream); ok {
+		origReq, transReq := originalRequestRawJSON, requestRawJSON
+		if responseTransformOmitsRequestBodies(record.plugin, record.plugin.Capabilities.ResponseTranslatorOmitRequestBodies) {
+			origReq, transReq = nil, nil
+		}
+		if translated, ok := h.callResponseTranslator(ctx, record, translator, from, to, model, origReq, transReq, body, stream); ok {
 			return translated, true
 		}
 	}
@@ -984,10 +1120,14 @@ func (h *Host) NormalizeResponseAfter(ctx context.Context, from, to sdktranslato
 	current := body
 	for _, record := range h.activeRecords() {
 		normalizer := record.plugin.Capabilities.ResponseAfterTranslator
-		if h.isPluginFused(record.id) || normalizer == nil {
+		if h.isPluginFused(record.id) || !recordMatchesResponseAfter(record.plugin, from, to) {
 			continue
 		}
-		if normalized, ok := h.callResponseNormalizer(ctx, record, "ResponseAfterTranslator.NormalizeResponse", normalizer, from, to, model, originalRequestRawJSON, requestRawJSON, current, stream); ok {
+		origReq, transReq := originalRequestRawJSON, requestRawJSON
+		if responseTransformOmitsRequestBodies(record.plugin, record.plugin.Capabilities.ResponseAfterTranslatorOmitRequestBodies) {
+			origReq, transReq = nil, nil
+		}
+		if normalized, ok := h.callResponseNormalizer(ctx, record, "ResponseAfterTranslator.NormalizeResponse", normalizer, from, to, model, origReq, transReq, current, stream); ok {
 			current = normalized
 		}
 	}
@@ -1065,14 +1205,14 @@ func (h *Host) callResponseNormalizer(ctx context.Context, record capabilityReco
 		ToFormat:          to.String(),
 		Model:             model,
 		Stream:            stream,
-		OriginalRequest:   adapterBody(originalRequestRawJSON, normalizer),
-		TranslatedRequest: adapterBody(requestRawJSON, normalizer),
-		Body:              adapterBody(body, normalizer),
+		OriginalRequest:   readOnlyAdapterBody(originalRequestRawJSON, normalizer),
+		TranslatedRequest: readOnlyAdapterBody(requestRawJSON, normalizer),
+		Body:              readOnlyAdapterBody(body, normalizer),
 	})
 	if errNormalizeResponse != nil || len(resp.Body) == 0 {
 		return nil, false
 	}
-	return adapterBody(resp.Body, normalizer), true
+	return readOnlyAdapterBody(resp.Body, normalizer), true
 }
 
 func (h *Host) callResponseTranslator(ctx context.Context, record capabilityRecord, translator pluginapi.ResponseTranslator, from, to sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, body []byte, stream bool) (out []byte, ok bool) {
@@ -1098,12 +1238,12 @@ func (h *Host) callResponseTranslator(ctx context.Context, record capabilityReco
 		ToFormat:          to.String(),
 		Model:             model,
 		Stream:            stream,
-		OriginalRequest:   adapterBody(originalRequestRawJSON, translator),
-		TranslatedRequest: adapterBody(requestRawJSON, translator),
-		Body:              adapterBody(body, translator),
+		OriginalRequest:   readOnlyAdapterBody(originalRequestRawJSON, translator),
+		TranslatedRequest: readOnlyAdapterBody(requestRawJSON, translator),
+		Body:              readOnlyAdapterBody(body, translator),
 	})
 	if errTranslateResponse != nil || len(resp.Body) == 0 {
 		return nil, false
 	}
-	return adapterBody(resp.Body, translator), true
+	return readOnlyAdapterBody(resp.Body, translator), true
 }

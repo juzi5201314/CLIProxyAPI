@@ -146,10 +146,37 @@ type Capabilities struct {
 	RequestNormalizer RequestNormalizer
 	// ResponseTranslator converts canonical responses into provider-specific payloads.
 	ResponseTranslator ResponseTranslator
+	// ResponseTranslatorFromFormats optionally restricts ResponseTranslator to the listed
+	// source formats (empty matches all formats). Honored on schema version 17+.
+	ResponseTranslatorFromFormats []string
+	// ResponseTranslatorToFormats optionally restricts ResponseTranslator to the listed
+	// target formats (empty matches all formats). Honored on schema version 17+.
+	ResponseTranslatorToFormats []string
+	// ResponseTranslatorOmitRequestBodies opts out of receiving OriginalRequest and
+	// TranslatedRequest in ResponseTranslator.TranslateResponse (schema version 17+).
+	ResponseTranslatorOmitRequestBodies bool
 	// ResponseBeforeTranslator normalizes upstream responses before native translation.
 	ResponseBeforeTranslator ResponseNormalizer
+	// ResponseBeforeTranslatorFromFormats optionally restricts ResponseBeforeTranslator to
+	// the listed source formats (empty matches all formats). Honored on schema version 17+.
+	ResponseBeforeTranslatorFromFormats []string
+	// ResponseBeforeTranslatorToFormats optionally restricts ResponseBeforeTranslator to
+	// the listed target formats (empty matches all formats). Honored on schema version 17+.
+	ResponseBeforeTranslatorToFormats []string
+	// ResponseBeforeTranslatorOmitRequestBodies opts out of receiving OriginalRequest and
+	// TranslatedRequest in ResponseBeforeTranslator.NormalizeResponse (schema version 17+).
+	ResponseBeforeTranslatorOmitRequestBodies bool
 	// ResponseAfterTranslator normalizes translated responses before delivery.
 	ResponseAfterTranslator ResponseNormalizer
+	// ResponseAfterTranslatorFromFormats optionally restricts ResponseAfterTranslator to
+	// the listed source formats (empty matches all formats). Honored on schema version 17+.
+	ResponseAfterTranslatorFromFormats []string
+	// ResponseAfterTranslatorToFormats optionally restricts ResponseAfterTranslator to
+	// the listed target formats (empty matches all formats). Honored on schema version 17+.
+	ResponseAfterTranslatorToFormats []string
+	// ResponseAfterTranslatorOmitRequestBodies opts out of receiving OriginalRequest and
+	// TranslatedRequest in ResponseAfterTranslator.NormalizeResponse (schema version 17+).
+	ResponseAfterTranslatorOmitRequestBodies bool
 	// RequestInterceptor rewrites execution requests before and after credential selection.
 	RequestInterceptor RequestInterceptor
 	// RequestInterceptorOmitBodyBefore opts out of receiving RequestInterceptRequest.Body

@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	codexresponses "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/codex/openai/responses"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -17,6 +18,7 @@ const issue9193PayloadBytes = 4 << 20
 var (
 	_ sdktranslator.OptionalRequestPluginHooks  = (*pluginhost.Host)(nil)
 	_ sdktranslator.OptionalResponsePluginHooks = (*pluginhost.Host)(nil)
+	_ sdktranslator.ScopedResponsePluginHooks   = (*pluginhost.Host)(nil)
 )
 
 var (
@@ -624,5 +626,138 @@ func BenchmarkIssue9193TranslateStream(b *testing.B) {
 				benchmarkIssue9193ChunksSink = reg.TranslateStream(context.Background(), sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse, "gpt-5.4", nil, nil, rawResp, &p)
 			}
 		})
+	}
+}
+
+func TestModelOnlyResponseFastPathRespectsActiveAndScopedPluginHooks(t *testing.T) {
+	transform := sdktranslator.ResponseTransform{
+		Stream:    codexresponses.ConvertCodexResponseToOpenAIResponses,
+		NonStream: codexresponses.ConvertCodexResponseToOpenAIResponsesNonStream,
+	}
+	newReg := func(hooks sdktranslator.PluginHooks) *sdktranslator.Registry {
+		reg := sdktranslator.NewRegistry()
+		reg.RegisterModelOnlyResponse(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatCodex, nil, transform)
+		reg.SetPluginHooks(hooks)
+		return reg
+	}
+
+	t.Run("inactive_plugin_hosts_keep_model_only_fast_path", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			host *pluginhost.Host
+		}{
+			{name: "empty_host", host: pluginhost.New()},
+			{name: "usage_only_host", host: newUsageOnlyPluginHost()},
+		} {
+			reg := newReg(tc.host)
+			if reg.ModelOnlyStream(sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse) == nil {
+				t.Fatalf("%s: ModelOnlyStream() = nil, want non-nil fast path", tc.name)
+			}
+			if reg.ModelOnlyNonStream(sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse) == nil {
+				t.Fatalf("%s: ModelOnlyNonStream() = nil, want non-nil fast path", tc.name)
+			}
+			if reg.ModelOnlyNonStream(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatOpenAIResponse) == nil {
+				t.Fatalf("%s: same-format ModelOnlyNonStream() = nil, want identity passthrough", tc.name)
+			}
+		}
+	})
+
+	t.Run("scoped_v17_response_hook_only_disables_matching_formats", func(t *testing.T) {
+		host := pluginhost.New()
+		host.RegisterPluginForTest("scoped-before", pluginapi.Plugin{
+			SchemaVersion: pluginabi.SchemaVersionResponseTransformScope,
+			Metadata:      pluginapi.Metadata{Name: "Scoped Before"},
+			Capabilities: pluginapi.Capabilities{
+				ResponseBeforeTranslator: responseNormalizerPluginFunc(func(_ context.Context, req pluginapi.ResponseTransformRequest) (pluginapi.PayloadResponse, error) {
+					return pluginapi.PayloadResponse{Body: req.Body}, nil
+				}),
+				ResponseBeforeTranslatorFromFormats: []string{"gemini"},
+				ResponseBeforeTranslatorToFormats:   []string{"claude"},
+			},
+		})
+		reg := newReg(host)
+		if reg.ModelOnlyStream(sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse) == nil {
+			t.Fatal("ModelOnlyStream(codex->openai-response) = nil for gemini->claude plugin, want non-nil")
+		}
+		if reg.ModelOnlyNonStream(sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse) == nil {
+			t.Fatal("ModelOnlyNonStream(codex->openai-response) = nil for gemini->claude plugin, want non-nil")
+		}
+
+		// Matching scope disables model-only fast path.
+		reg.RegisterModelOnlyResponse(sdktranslator.FormatClaude, sdktranslator.FormatGemini, nil, transform)
+		if reg.ModelOnlyStream(sdktranslator.FormatGemini, sdktranslator.FormatClaude) != nil {
+			t.Fatal("ModelOnlyStream(gemini->claude) != nil, want nil when scoped plugin matches")
+		}
+		if reg.ModelOnlyNonStream(sdktranslator.FormatGemini, sdktranslator.FormatClaude) != nil {
+			t.Fatal("ModelOnlyNonStream(gemini->claude) != nil, want nil when scoped plugin matches")
+		}
+	})
+
+	t.Run("legacy_unscoped_response_hook_disables_model_only", func(t *testing.T) {
+		host := pluginhost.New()
+		host.RegisterPluginForTest("legacy-before", pluginapi.Plugin{
+			SchemaVersion: 6,
+			Metadata:      pluginapi.Metadata{Name: "Legacy Before"},
+			Capabilities: pluginapi.Capabilities{
+				ResponseBeforeTranslator: responseNormalizerPluginFunc(func(_ context.Context, req pluginapi.ResponseTransformRequest) (pluginapi.PayloadResponse, error) {
+					return pluginapi.PayloadResponse{Body: req.Body}, nil
+				}),
+			},
+		})
+		reg := newReg(host)
+		if reg.ModelOnlyStream(sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse) != nil {
+			t.Fatal("ModelOnlyStream() != nil for legacy unscoped response normalizer")
+		}
+		if reg.ModelOnlyNonStream(sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse) != nil {
+			t.Fatal("ModelOnlyNonStream() != nil for legacy unscoped response normalizer")
+		}
+	})
+}
+
+func TestTranslateStreamSkipsBlankSSEDelimitersForResponsePlugins(t *testing.T) {
+	beforeCalls := 0
+	afterCalls := 0
+	host := pluginhost.New()
+	host.RegisterPluginForTest("count-hooks", pluginapi.Plugin{
+		Metadata: pluginapi.Metadata{Name: "Count Hooks"},
+		Capabilities: pluginapi.Capabilities{
+			ResponseBeforeTranslator: responseNormalizerPluginFunc(func(_ context.Context, req pluginapi.ResponseTransformRequest) (pluginapi.PayloadResponse, error) {
+				beforeCalls++
+				return pluginapi.PayloadResponse{Body: req.Body}, nil
+			}),
+			ResponseAfterTranslator: responseNormalizerPluginFunc(func(_ context.Context, req pluginapi.ResponseTransformRequest) (pluginapi.PayloadResponse, error) {
+				afterCalls++
+				return pluginapi.PayloadResponse{Body: req.Body}, nil
+			}),
+		},
+	})
+
+	reg := sdktranslator.NewRegistry()
+	reg.RegisterModelOnlyResponse(
+		sdktranslator.FormatOpenAIResponse,
+		sdktranslator.FormatCodex,
+		nil,
+		sdktranslator.ResponseTransform{Stream: codexresponses.ConvertCodexResponseToOpenAIResponses},
+	)
+	reg.SetPluginHooks(host)
+
+	var param any
+	for _, blank := range [][]byte{nil, []byte(""), []byte("   \r\n")} {
+		got := reg.TranslateStream(context.Background(), sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse, "gpt-5.4", nil, nil, blank, &param)
+		if len(got) != 1 || !bytes.Equal(got[0], blank) {
+			t.Fatalf("blank chunk %q returned %q, want passthrough", blank, got)
+		}
+	}
+	if beforeCalls != 0 || afterCalls != 0 {
+		t.Fatalf("blank SSE delimiters invoked plugins: before=%d after=%d, want 0/0", beforeCalls, afterCalls)
+	}
+
+	dataLine := []byte(`data: {"type":"response.output_text.delta","delta":"hi"}`)
+	got := reg.TranslateStream(context.Background(), sdktranslator.FormatCodex, sdktranslator.FormatOpenAIResponse, "gpt-5.4", nil, nil, dataLine, &param)
+	if len(got) != 1 || !bytes.Equal(got[0], dataLine) {
+		t.Fatalf("data chunk returned %q, want %q", got, dataLine)
+	}
+	if beforeCalls != 1 || afterCalls != 1 {
+		t.Fatalf("data chunk invoked plugins: before=%d after=%d, want 1/1", beforeCalls, afterCalls)
 	}
 }

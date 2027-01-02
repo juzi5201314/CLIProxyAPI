@@ -13,6 +13,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
@@ -262,12 +263,21 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
 	}
 	if resp.Capabilities.ResponseTranslator {
 		plugin.Capabilities.ResponseTranslator = adapter
+		plugin.Capabilities.ResponseTranslatorFromFormats = normalizeCapabilityFormatList(resp.Capabilities.ResponseTranslatorFromFormats)
+		plugin.Capabilities.ResponseTranslatorToFormats = normalizeCapabilityFormatList(resp.Capabilities.ResponseTranslatorToFormats)
+		plugin.Capabilities.ResponseTranslatorOmitRequestBodies = resp.Capabilities.ResponseTranslatorOmitRequestBodies
 	}
 	if resp.Capabilities.ResponseBeforeTranslator {
 		plugin.Capabilities.ResponseBeforeTranslator = rpcResponseNormalizer{rpcPluginAdapter: adapter, method: pluginabi.MethodResponseNormalizeBefore}
+		plugin.Capabilities.ResponseBeforeTranslatorFromFormats = normalizeCapabilityFormatList(resp.Capabilities.ResponseBeforeTranslatorFromFormats)
+		plugin.Capabilities.ResponseBeforeTranslatorToFormats = normalizeCapabilityFormatList(resp.Capabilities.ResponseBeforeTranslatorToFormats)
+		plugin.Capabilities.ResponseBeforeTranslatorOmitRequestBodies = resp.Capabilities.ResponseBeforeTranslatorOmitRequestBodies
 	}
 	if resp.Capabilities.ResponseAfterTranslator {
 		plugin.Capabilities.ResponseAfterTranslator = rpcResponseNormalizer{rpcPluginAdapter: adapter, method: pluginabi.MethodResponseNormalizeAfter}
+		plugin.Capabilities.ResponseAfterTranslatorFromFormats = normalizeCapabilityFormatList(resp.Capabilities.ResponseAfterTranslatorFromFormats)
+		plugin.Capabilities.ResponseAfterTranslatorToFormats = normalizeCapabilityFormatList(resp.Capabilities.ResponseAfterTranslatorToFormats)
+		plugin.Capabilities.ResponseAfterTranslatorOmitRequestBodies = resp.Capabilities.ResponseAfterTranslatorOmitRequestBodies
 	}
 	if resp.Capabilities.ResponseInterceptor {
 		plugin.Capabilities.ResponseInterceptor = adapter
@@ -911,12 +921,35 @@ func (a *rpcPluginAdapter) HandleRequestComplete(ctx context.Context, completion
 	return errCall
 }
 
+func callPluginResponseTransform(ctx context.Context, client pluginClient, method string, req pluginapi.ResponseTransformRequest) (pluginapi.PayloadResponse, error) {
+	if b, ok := asBinary(client); ok {
+		v, _, err := callBinary[pluginapi.PayloadResponse](ctx, b, method, req)
+		return v, err
+	}
+	rawRequest, release, errEncode := pluginwire.AcquireResponseTransformJSON(
+		ctx,
+		req.FromFormat,
+		req.ToFormat,
+		req.Model,
+		req.Stream,
+		req.OriginalRequest,
+		req.TranslatedRequest,
+		req.Body,
+	)
+	if errEncode != nil {
+		return pluginapi.PayloadResponse{}, fmt.Errorf("marshal plugin request %s: %w", method, errEncode)
+	}
+	callCtx, finishFallback := withPluginCallFinish(ctx, release)
+	defer finishFallback()
+	return callPluginRaw[pluginapi.PayloadResponse](callCtx, client, method, rawRequest)
+}
+
 func (a *rpcPluginAdapter) TranslateResponse(ctx context.Context, req pluginapi.ResponseTransformRequest) (pluginapi.PayloadResponse, error) {
-	return callPlugin[pluginapi.PayloadResponse](ctx, a.client, pluginabi.MethodResponseTranslate, req)
+	return callPluginResponseTransform(ctx, a.client, pluginabi.MethodResponseTranslate, req)
 }
 
 func (a rpcResponseNormalizer) NormalizeResponse(ctx context.Context, req pluginapi.ResponseTransformRequest) (pluginapi.PayloadResponse, error) {
-	return callPlugin[pluginapi.PayloadResponse](ctx, a.client, a.method, req)
+	return callPluginResponseTransform(ctx, a.client, a.method, req)
 }
 
 func (a *rpcPluginAdapter) InterceptResponse(ctx context.Context, req pluginapi.ResponseInterceptRequest) (pluginapi.ResponseInterceptResponse, error) {

@@ -27,3 +27,12 @@ type OptionalResponsePluginHooks interface {
 	HasActiveResponseTranslator() bool
 	HasActiveResponseAfterNormalizer() bool
 }
+
+// ScopedResponsePluginHooks may be implemented by PluginHooks instances to
+// report whether any active plugin currently handles response normalization
+// or translation for a specific (from, to) format pair.
+type ScopedResponsePluginHooks interface {
+	HasActiveResponseBeforeNormalizerFor(from, to Format) bool
+	HasActiveResponseTranslatorFor(from, to Format) bool
+	HasActiveResponseAfterNormalizerFor(from, to Format) bool
+}

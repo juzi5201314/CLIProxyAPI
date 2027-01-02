@@ -59,7 +59,11 @@ const (
 	// plugins via capabilities.session_binding_outcome_observer and session_binding.outcome.
 	// Version 16 adds opt-in post-restart explicit session binding restore via
 	// capabilities.session_binding_restorer and the session_binding.restore.* methods.
-	SchemaVersion uint32 = 16
+	// Version 17 adds opt-in format scoping (from/to format allowlists) and
+	// request-body omission flags on ResponseBeforeTranslator, ResponseTranslator,
+	// and ResponseAfterTranslator capabilities so plugins only receive matching
+	// format pairs and can opt out of OriginalRequest/TranslatedRequest payloads.
+	SchemaVersion uint32 = 17
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -112,6 +116,10 @@ const (
 	// may opt into post-restart native explicit session binding restore via
 	// capabilities.session_binding_restorer and session_binding.restore.* methods.
 	SchemaVersionSessionBindingRestore uint32 = 16
+	// SchemaVersionResponseTransformScope is the first schema version where response
+	// normalizers and response translators may declare format allowlists and opt out
+	// of receiving OriginalRequest and TranslatedRequest payloads.
+	SchemaVersionResponseTransformScope uint32 = 17
 )
 
 const (
